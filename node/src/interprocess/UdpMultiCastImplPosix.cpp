@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>

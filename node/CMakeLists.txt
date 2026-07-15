@@ -45,11 +45,20 @@ else()
 	LIST(APPEND LUX_COMMUNICATION_NODE_SRC
 		${CMAKE_CURRENT_SOURCE_DIR}/src/interprocess/UdpMultiCastImplPosix.cpp
 		${CMAKE_CURRENT_SOURCE_DIR}/src/platform/PlatformDefsPosix.cpp
-		${CMAKE_CURRENT_SOURCE_DIR}/src/platform/SharedMemoryPosix.cpp
 		${CMAKE_CURRENT_SOURCE_DIR}/src/transport/ShmNotifyPosix.cpp
 		${CMAKE_CURRENT_SOURCE_DIR}/src/platform/NetSocketPosix.cpp
 		${CMAKE_CURRENT_SOURCE_DIR}/src/transport/IoReactorPosix.cpp
 	)
+	if(ANDROID)
+		# bionic has no shm_open/shm_unlink — SHM transport stubbed out.
+		LIST(APPEND LUX_COMMUNICATION_NODE_SRC
+			${CMAKE_CURRENT_SOURCE_DIR}/src/platform/SharedMemoryAndroid.cpp
+		)
+	else()
+		LIST(APPEND LUX_COMMUNICATION_NODE_SRC
+			${CMAKE_CURRENT_SOURCE_DIR}/src/platform/SharedMemoryPosix.cpp
+		)
+	endif()
 endif()
 
 add_component(
@@ -86,7 +95,8 @@ endif()
 
 if(WIN32)
 	target_link_libraries(node PRIVATE ws2_32)
-else()
+elseif(NOT ANDROID)
+	# bionic folds librt into libc; only desktop Linux needs the explicit link.
 	target_link_libraries(node PRIVATE rt)
 endif()
 
