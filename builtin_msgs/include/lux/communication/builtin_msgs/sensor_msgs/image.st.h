@@ -14,6 +14,10 @@ namespace lux::communication::builtin_msgs::sensor_msgs
 		friend class ::lux::communication::builtin_msgs::pb_st_converter;
 		ImageS();
 		explicit ImageS(const char* path);
+		// Allocate an UNINITIALIZED width*height*channels 8-bit buffer that the
+		// producer fills in place via data() — the write-into counterpart of the
+		// copying ctor below (skips one full-frame memcpy per image).
+		ImageS(int width, int height, int channels);
 		// copy
 		ImageS(int width, int height, int channels, const void* data);
 		// element_size = bytes per channel element (1=8U, 2=16U, 4=32F).

@@ -22,12 +22,22 @@ namespace lux::communication::builtin_msgs::sensor_msgs
 	namespace
 	{
 		// Read a whole file into memory (one IO; shared by magic sniffing +
-		// libjpeg/stb from-memory decode).
+		// libjpeg/stb from-memory decode). Sized upfront + one read() call —
+		// the istreambuf_iterator range ctor this replaces pulled the file one
+		// byte at a time through the stream buffer and regrew the vector along
+		// the way, which showed up as ~11 s of pure overhead per EuRoC run.
 		std::vector<unsigned char> readAllBytes(const char* path)
 		{
-			std::ifstream f(path, std::ios::binary);
-			return std::vector<unsigned char>((std::istreambuf_iterator<char>(f)),
-											   std::istreambuf_iterator<char>());
+			std::ifstream f(path, std::ios::binary | std::ios::ate);
+			if (!f) return {};
+			const std::streamsize size = f.tellg();
+			if (size <= 0) return {};
+			std::vector<unsigned char> buf(static_cast<size_t>(size));
+			f.seekg(0, std::ios::beg);
+			f.read(reinterpret_cast<char*>(buf.data()), size);
+			if (f.gcount() != size)
+				buf.resize(static_cast<size_t>(f.gcount()));
+			return buf;
 		}
 
 #ifdef LUX_HAVE_LIBJPEG
@@ -97,6 +107,17 @@ namespace lux::communication::builtin_msgs::sensor_msgs
 	ImageS::ImageS(const char* path)
 	{
 		load(path);
+	}
+
+	ImageS::ImageS(int width, int height, int channels)
+	{
+		_width = width;
+		_height = height;
+		_channels = channels;
+		_element_size = 1;
+		size_t image_size = (size_t)_width * _height * _channels * _element_size;
+
+		_data = STBI_MALLOC(image_size);   // deliberately uninitialized
 	}
 
 	ImageS::ImageS(int width, int height, int channels, const void* data)
