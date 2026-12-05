@@ -2,8 +2,6 @@
 #include "lux/communication/executor/SeqOrderedExecutor.hpp"
 #include "lux/communication/SubscriberBase.hpp"
 
-#include <limits>
-
 namespace lux::communication
 {
     SeqOrderedCore::SeqOrderedCore()
@@ -73,12 +71,15 @@ namespace lux::communication
     void SeqOrderedCore::onReady(SubscriberBase* sub)
     {
         // Far ahead of the number the buffer waits for: one message this
-        // turn, so that the subscriber holding that number catches up.
-        // spinSome() / spinAll() take everything that is ready, once.
-        size_t count = takingAllReady() ? std::numeric_limits<size_t>::max() : kMaxDrainPerSubscriber;
+        // turn, so that the subscriber holding that number catches up.  The
+        // same in spinSome() / spinAll(): a pass gives such turns until what
+        // was queued before it is delivered (passUnfinished()), rather than
+        // taking a subscriber's whole queue at once — which would put almost
+        // all of it beyond the ring (two subscribers' numbers interleave).
+        size_t count = kMaxDrainPerSubscriber;
         const uint64_t next = buffer_.nextSeq();
         auto mark = last_drained_.find(sub);
-        if (!takingAllReady() && mark != last_drained_.end() && mark->second > next && mark->second - next >= kMaxWindow)
+        if (mark != last_drained_.end() && mark->second > next && mark->second - next >= kMaxWindow)
             count = 1;
 
         // Drained in the turn itself: the subscriber was taken off the ready
@@ -95,6 +96,23 @@ namespace lux::communication
             last_drained_.emplace(sub, drain_buffer_.back().seq);
         for (auto& e : drain_buffer_)
             buffer_.put(std::move(e));
+    }
+
+    void SeqOrderedCore::beginPass()
+    {
+        pass_until_ = seqIssued();
+        pass_seen_  = buffer_.nextSeq();
+    }
+
+    bool SeqOrderedCore::passUnfinished()
+    {
+        // Another round while numbers queued before the pass are still to
+        // be delivered — and the last rounds got somewhere: stuck on a number
+        // that has not arrived yet, the pass ends.
+        const uint64_t next = buffer_.nextSeq();
+        const bool moved = next != pass_seen_;
+        pass_seen_ = next;
+        return moved && next < pass_until_;
     }
 
     bool SeqOrderedCore::runHeld()

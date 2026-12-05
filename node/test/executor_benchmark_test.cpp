@@ -15,6 +15,8 @@
  * Message type: trivially-copyable 8-byte double (SmallValueMessage fast path).
  */
 
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <iomanip>
 #include <thread>
@@ -31,6 +33,9 @@
 #include <lux/communication/executor/TimeOrderedExecutor.hpp>
 
 namespace comm = lux::communication;
+
+// `seq` mode: also print what the reorder buffer saw.
+static bool g_seq_stats = false;
 
 static comm::NodeOptions intraOpts()
 {
@@ -219,6 +224,12 @@ static BenchResult benchSeqOrdered(int N)
     auto t2 = std::chrono::steady_clock::now();
 
     pub_th.join(); exec.stop();
+    if (g_seq_stats)
+    {
+        const auto s = exec.stats();
+        std::cout << "  in window " << s.in_window << ", beyond " << s.beyond_window
+                  << ", max ahead " << s.max_ahead << "\n";
+    }
 
     double ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     return {"SeqOrdered spinSome() [2pub 2sub]", total, ms, total / (ms / 1000.0)};
@@ -338,9 +349,20 @@ static BenchResult benchMultiPublisher(int msgs_per_pub, int num_pubs)
 }
 
 // ────────────────────────────────────────────────────────────
-int main()
+int main(int argc, char** argv)
 {
     const int N = 5'000'000;  // 5M messages per benchmark
+
+    // `executor_benchmark_test seq [runs]`: only the SeqOrdered case, for a
+    // profiler or for comparing two builds.
+    if (argc > 1 && std::string(argv[1]) == "seq")
+    {
+        const int runs = argc > 2 ? std::max(1, std::atoi(argv[2])) : 5;
+        g_seq_stats = true;
+        for (int i = 0; i < runs; ++i)
+            printResult(benchSeqOrdered(N));
+        return 0;
+    }
 
     std::cout << "═══════════════════════════════════════════════════════════════════════════\n";
     std::cout << "  Executor Benchmark  (" << N/1e6 << "M msgs per test, intra-process only)\n";

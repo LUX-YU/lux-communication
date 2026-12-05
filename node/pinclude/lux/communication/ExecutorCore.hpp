@@ -161,6 +161,21 @@ namespace lux::communication
         /// ranCallbacks().  Returns whether it ran anything.
         virtual bool runHeld() { return false; }
 
+        /// A pass of spinSome() / spinAll() begins: the subscribers ready now
+        /// are about to have a turn each.
+        virtual void beginPass() {}
+
+        /// Every subscriber that was ready when the pass began has had its
+        /// turn: whether those queued again have another within the same
+        /// pass.  For an executor whose turns are bounded even then
+        /// (SeqOrderedExecutor), as long as it has not yet delivered what was
+        /// queued before the pass began.
+        virtual bool passUnfinished() { return false; }
+
+        /// The number the next message queued for one of this executor's
+        /// subscribers will get (see allocateSeq()).
+        uint64_t seqIssued() const { return exec_seq_.load(std::memory_order_acquire); }
+
         /// When something it holds falls due by the clock alone, with no
         /// message to wake it (TimeOrderedExecutor): the loop does not sleep
         /// past it.  max() = never.

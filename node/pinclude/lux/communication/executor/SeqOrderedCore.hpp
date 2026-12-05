@@ -47,6 +47,8 @@ namespace lux::communication
         void skipSeq(uint64_t seq) override;
         void skipSeqs(std::span<const uint64_t> seqs) override;
         void onReady(SubscriberBase *sub) override;
+        void beginPass() override;
+        bool passUnfinished() override;
         bool runHeld() override;
         void purge(SubscriberBase *sub) override;
 
@@ -85,5 +87,11 @@ namespace lux::communication
 
         // The number each subscriber's last turn ended at, for the throttle.
         std::unordered_map<SubscriberBase*, uint64_t> last_drained_;
+
+        // A pass of spinSome() / spinAll(): it goes on until the buffer is
+        // past pass_until_ (the first number handed out after it began), as
+        // long as the buffer moves (pass_seen_: where it was last looked at).
+        uint64_t pass_until_ = 0;
+        uint64_t pass_seen_  = 0;
     };
 } // namespace lux::communication

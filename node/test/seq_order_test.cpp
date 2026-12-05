@@ -38,9 +38,54 @@ struct TestMessage {
     uint64_t publish_order;  // Global publish order (for verification)
 };
 
+/// A backlog on two subscribers whose numbers interleave: one spinSome()
+/// delivers all of it, in order, without the reorder buffer holding more
+/// than its ring.  (It used to take each subscriber's whole queue in one
+/// turn, and nearly every message went past the ring into the slow heap.)
+static bool backlogInOneSpinSome()
+{
+    std::cout << "--- backlog, one spinSome() ---" << std::endl;
+    const int per_topic = 200000;
+
+    comm::Domain domain(2);
+    comm::Node node("backlog", domain, intraOpts());
+    auto pub_a = node.createPublisher<TestMessage>("/backlog_a");
+    auto pub_b = node.createPublisher<TestMessage>("/backlog_b");
+    std::vector<uint64_t> got;
+    got.reserve(2 * per_topic);
+    auto onMessage = [&](const TestMessage& m) { got.push_back(m.publish_order); };
+    auto sub_a = node.createSubscriber<TestMessage>("/backlog_a", onMessage);
+    auto sub_b = node.createSubscriber<TestMessage>("/backlog_b", onMessage);
+
+    comm::SeqOrderedExecutor executor;
+    executor.addNode(node);
+    uint64_t order = 0;
+    for (int i = 0; i < per_topic; ++i)
+    {
+        pub_a->publish(TestMessage{1, i, order++});
+        pub_b->publish(TestMessage{2, i, order++});
+    }
+
+    executor.spinSome();
+
+    bool in_order = true;
+    for (size_t i = 0; i < got.size(); ++i)
+        in_order = in_order && got[i] == i;
+    const auto stats = executor.stats();
+    std::cout << "delivered " << got.size() << " of " << 2 * per_topic << (in_order ? ", in order" : ", OUT OF ORDER")
+              << "; in window " << stats.in_window << ", beyond " << stats.beyond_window
+              << ", max ahead " << stats.max_ahead << std::endl;
+    const bool ok = got.size() == static_cast<size_t>(2 * per_topic) && in_order && stats.beyond_window == 0;
+    std::cout << (ok ? "OK" : "FAILED") << std::endl;
+    return ok;
+}
+
 int main()
 {
     using namespace lux::communication;
+
+    if (!backlogInOneSpinSome())
+        return 1;
 
     std::cout << "=== SeqOrderedExecutor Order & Performance Test ===" << std::endl;
 

@@ -318,7 +318,11 @@ namespace lux::communication
         // The subscribers ready as the pass begins, and no others: one that
         // is put back meanwhile (a callback published to it) waits for the
         // next call.  Each takes what it has queued as its turn begins.
+        // An executor whose turns stay bounded here too may ask for more
+        // rounds of the same pass (passUnfinished()): those queued again,
+        // by their turn or by a callback, then have another.
         const size_t before = callbacks_left_;
+        beginPass();
         size_t left = ready_queue_.size_approx();
         bool   held = true; // the executor's own: those due run even with no subscriber ready
         while (left > 0 || held)
@@ -329,6 +333,8 @@ namespace lux::communication
             if (taken == 0 || cutShort())
                 break;
             left -= taken < left ? taken : left;
+            if (left == 0 && passUnfinished())
+                left = ready_queue_.size_approx();
         }
         return callbacks_left_ != before;
     }
