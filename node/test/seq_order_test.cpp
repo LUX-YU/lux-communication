@@ -29,7 +29,7 @@ namespace comm = lux::communication;
 
 static comm::NodeOptions intraOpts()
 {
-	return { .enable_discovery = false, .enable_shm = false, .enable_net = false };
+    return {.reach = lux::communication::Reach::Process};
 }
 
 struct TestMessage {
@@ -88,7 +88,7 @@ int main()
 
     // Create executor (SeqOrderedExecutor for strict ordering)
     SeqOrderedExecutor executor;
-    executor.addNode(&node);
+    executor.addNode(node);
 
     // Flag to signal publisher thread to stop
     std::atomic<bool> publishing_done{false};
@@ -156,7 +156,7 @@ int main()
     auto end_time = std::chrono::high_resolution_clock::now();
 
     executor.stop();
-    executor.removeNode(&node);
+    executor.removeNode(node);
     publisher_thread.join();
 
     // Calculate performance metrics
@@ -174,10 +174,10 @@ int main()
     // Print ReorderBuffer diagnostics
     std::cout << "\n=== ReorderBuffer Diagnostics ===" << std::endl;
     const auto& stats = executor.stats();
-    std::cout << "Ring put OK:       " << stats.ring_put_ok << std::endl;
-    std::cout << "Max window:        " << stats.max_window << std::endl;
-    std::cout << "Discarded old:     " << stats.discarded_old << std::endl;
-    std::cout << "Final pending:     " << executor.pending_size() << std::endl;
+    std::cout << "Ring put OK:       " << stats.in_window << std::endl;
+    std::cout << "Max window:        " << stats.max_ahead << std::endl;
+    std::cout << "Discarded old:     " << stats.dropped_behind << std::endl;
+    std::cout << "Final pending:     " << executor.heldCount() << std::endl;
 
     // Verify ordering
     std::cout << "\n=== Order Verification ===" << std::endl;

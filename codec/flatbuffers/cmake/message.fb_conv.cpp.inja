@@ -1,0 +1,39 @@
+{# The struct <-> flatbuffers conversions of one message header.
+
+    A field is converted by the conversion of its own type, whatever that is
+    (flatbuffers::Converter<its type>): a number is stored as it is, a fixed-size
+    leaf type as a flatbuffers struct, anything else as an offset to what
+    was written before.  The one thing that differs here is how the table
+    takes a struct: by address.  `custom.types[...].struct` says which types
+    those are. #}{% set file = at(custom.files, logical_path) %}// Generated from {{ file.header }} when the project was built
+// (lux_target_add_flatbuffers_messages).  Do not edit: change the struct.
+#include "{{ file.fb_conv_header }}"
+
+namespace lux::communication::codec::flatbuffers
+{
+{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}    auto Converter<::{{ decl.fq_name }}>::pack(::flatbuffers::FlatBufferBuilder& builder,
+        const ::{{ decl.fq_name }}& in) -> Stored
+    {
+        // What a table refers to is written before the table itself.
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}        const auto f_{{ field.name }} = Converter<decltype(in.{{ field.name }})>::pack(builder, in.{{ field.name }});
+{% endif %}{% endfor %}
+        ::{{ replace(at(at(custom.types, decl.fq_name), "fbs"), ".", "::") }}Builder table(builder);
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% if t.__kind == "BuiltinType" %}        table.add_{{ field.name }}(f_{{ field.name }});
+{% else if existsIn(custom.scalars, field.type_id) %}        table.add_{{ field.name }}(f_{{ field.name }});
+{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}        table.add_{{ field.name }}(f_{{ field.name }});
+{% else if existsIn(at(custom.types, field.type_id), "struct") %}        table.add_{{ field.name }}({% if at(at(custom.types, field.type_id), "struct") %}&{% endif %}f_{{ field.name }});
+{% else %}        table.add_{{ field.name }}(f_{{ field.name }});
+{% endif %}{% endif %}{% endfor %}        return table.Finish();
+    }
+
+    void Converter<::{{ decl.fq_name }}>::unpack(const Table* in, ::{{ decl.fq_name }}& out)
+    {
+        if (!in)
+        {
+            out = ::{{ decl.fq_name }}{};
+            return;
+        }
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}        Converter<decltype(out.{{ field.name }})>::unpack(in->{{ field.name }}(), out.{{ field.name }});
+{% endif %}{% endfor %}    }
+
+{% endfor %}} // namespace lux::communication::codec::flatbuffers

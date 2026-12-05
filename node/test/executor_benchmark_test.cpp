@@ -12,7 +12,7 @@
  *  7. SingleThreadedExecutor  — spin()    — 1 pub, N subs (fan-out scaling)
  *  8. SingleThreadedExecutor  — spin()    — N pubs, 1 sub (multi-publisher)
  *
- * Message type: trivially-copyable 8-byte double (SmallValueMsg fast path).
+ * Message type: trivially-copyable 8-byte double (SmallValueMessage fast path).
  */
 
 #include <iostream>
@@ -24,7 +24,7 @@
 #include <string>
 
 #include <lux/communication/Node.hpp>
-#include <lux/communication/CallbackGroupBase.hpp>
+#include <lux/communication/CallbackGroup.hpp>
 #include <lux/communication/executor/SingleThreadedExecutor.hpp>
 #include <lux/communication/executor/MultiThreadedExecutor.hpp>
 #include <lux/communication/executor/SeqOrderedExecutor.hpp>
@@ -34,7 +34,7 @@ namespace comm = lux::communication;
 
 static comm::NodeOptions intraOpts()
 {
-    return { .enable_discovery = false, .enable_shm = false, .enable_net = false };
+    return {.reach = lux::communication::Reach::Process};
 }
 
 struct BenchResult {
@@ -67,7 +67,7 @@ static BenchResult benchSingleThreadedSpin(int N)
     auto pub = node.createPublisher<double>("/bench");
 
     comm::SingleThreadedExecutor exec;
-    exec.addNode(&node);
+    exec.addNode(node);
     std::thread spin_th([&] { exec.spin(); });
 
     auto t1 = std::chrono::steady_clock::now();
@@ -96,7 +96,7 @@ static BenchResult benchSingleThreadedSpinSome(int N)
     auto pub = node.createPublisher<double>("/bench");
 
     comm::SingleThreadedExecutor exec;
-    exec.addNode(&node);
+    exec.addNode(node);
 
     // Publisher thread
     std::thread pub_th([&] {
@@ -128,7 +128,7 @@ static BenchResult benchMultiThreadedSpin(int N, size_t threads)
     auto pub = node.createPublisher<double>("/bench");
 
     comm::MultiThreadedExecutor exec(threads);
-    exec.addNode(&node);
+    exec.addNode(node);
     std::thread spin_th([&] { exec.spin(); });
 
     auto t1 = std::chrono::steady_clock::now();
@@ -153,7 +153,7 @@ static BenchResult benchMultiThreadedReentrant(int N, size_t threads, int num_su
     comm::Node node("mt_re", domain, intraOpts());
 
     // Create a Reentrant callback group
-    comm::CallbackGroupBase group_r(&node, comm::CallbackGroupType::Reentrant);
+    comm::CallbackGroup group_r(node, comm::CallbackGroupType::Reentrant);
 
     std::atomic<int> count{0};
     std::vector<std::shared_ptr<comm::Subscriber<double>>> subs;
@@ -161,7 +161,7 @@ static BenchResult benchMultiThreadedReentrant(int N, size_t threads, int num_su
     {
         auto sub = node.createSubscriber<double>("/bench",
             [&](const double&) { count.fetch_add(1, std::memory_order_relaxed); },
-            &group_r);
+            group_r);
         subs.push_back(std::move(sub));
     }
     auto pub = node.createPublisher<double>("/bench");
@@ -169,7 +169,7 @@ static BenchResult benchMultiThreadedReentrant(int N, size_t threads, int num_su
     const int total = N * num_subs;
 
     comm::MultiThreadedExecutor exec(threads);
-    exec.addNode(&node);
+    exec.addNode(node);
     std::thread spin_th([&] { exec.spin(); });
 
     auto t1 = std::chrono::steady_clock::now();
@@ -203,7 +203,7 @@ static BenchResult benchSeqOrdered(int N)
     auto pub_b = node.createPublisher<double>("/bench_b");
 
     comm::SeqOrderedExecutor exec;
-    exec.addNode(&node);
+    exec.addNode(node);
 
     const int total = N * 2;
     std::thread pub_th([&] {
@@ -239,7 +239,7 @@ static BenchResult benchTimeOrdered(int N)
 
     // time_offset=0 → execute immediately (no reorder delay)
     comm::TimeOrderedExecutor exec(std::chrono::nanoseconds{0});
-    exec.addNode(&node);
+    exec.addNode(node);
     std::thread spin_th([&] { exec.spin(); });
 
     auto t1 = std::chrono::steady_clock::now();
@@ -275,7 +275,7 @@ static BenchResult benchFanOut(int N, int num_subs)
     const int total = N * num_subs;
 
     comm::SingleThreadedExecutor exec;
-    exec.addNode(&node);
+    exec.addNode(node);
     std::thread spin_th([&] { exec.spin(); });
 
     auto t1 = std::chrono::steady_clock::now();
@@ -310,7 +310,7 @@ static BenchResult benchMultiPublisher(int msgs_per_pub, int num_pubs)
     const int total = msgs_per_pub * num_pubs;
 
     comm::SingleThreadedExecutor exec;
-    exec.addNode(&node);
+    exec.addNode(node);
     std::thread spin_th([&] { exec.spin(); });
 
     auto t1 = std::chrono::steady_clock::now();
@@ -348,7 +348,7 @@ int main()
     std::cout << std::left << std::setw(52) << "Test"
               << std::right << std::setw(12) << "Throughput"
               << "    " << std::setw(8) << "Time" << "\n";
-    std::cout << std::string(78, '─') << "\n";
+    std::cout << std::string(78, '-') << "\n";
 
     std::vector<BenchResult> results;
 
@@ -376,9 +376,9 @@ int main()
     results.push_back(benchTimeOrdered(N));
     printResult(results.back());
 
-    std::cout << std::string(78, '─') << "\n";
+    std::cout << std::string(78, '-') << "\n";
     std::cout << "  Fan-out scaling (1 publisher → N subscribers)\n";
-    std::cout << std::string(78, '─') << "\n";
+    std::cout << std::string(78, '-') << "\n";
 
     // 7. Fan-out: 1, 2, 4, 8, 16 subscribers
     for (int subs : {1, 2, 4, 8, 16})
@@ -388,9 +388,9 @@ int main()
         printResult(results.back());
     }
 
-    std::cout << std::string(78, '─') << "\n";
+    std::cout << std::string(78, '-') << "\n";
     std::cout << "  Multi-publisher contention (N publishers → 1 subscriber)\n";
-    std::cout << std::string(78, '─') << "\n";
+    std::cout << std::string(78, '-') << "\n";
 
     // 8. Multi-publisher: 1, 2, 4, 8 publishers
     for (int pubs : {1, 2, 4, 8})

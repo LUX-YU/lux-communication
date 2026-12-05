@@ -1,106 +1,99 @@
-#include <lux/communication/TopicBase.hpp>
-#include <lux/communication/PublisherBase.hpp>
+#include <lux/communication/detail/TopicBase.hpp>
 #include <lux/communication/SubscriberBase.hpp>
 
-#include <memory>
-#include <vector>
-#include <limits>
+#include <algorithm>
+#include <thread>
 
 namespace lux::communication
 {
-    static inline constexpr size_t invalid_id = std::numeric_limits<size_t>::max();
-
     TopicBase::TopicBase()
-        : sub_snapshot_(std::make_shared<const std::vector<SubscriberBase*>>())
     {
+        lists_.push_back(std::make_unique<const SubscriberList>());
+        current_.store(lists_.back().get(), std::memory_order_seq_cst);
     }
 
     TopicBase::~TopicBase() = default;
 
-    void TopicBase::addPublisher(PublisherBase* pub)
+    // ── Publishers ──
+
+    void TopicBase::addWalker(WalkCount* walking)
     {
-        if (pub == nullptr)
-        {
-            return;
-        }
-
-        std::lock_guard<std::mutex> lck(mutex_pub_);
-        if (publishers_.contains(pub->idInTopic()))
-        {
-            return;
-        }
-
-        auto idx = publishers_.insert(pub);
-        pub->setIdInTopic(idx);
+        std::lock_guard<std::mutex> lck(mutex_);
+        walkers_.push_back(walking);
     }
+
+    size_t TopicBase::subscriberCount()
+    {
+        std::lock_guard<std::mutex> lck(mutex_);
+        return subscribers_.size();
+    }
+
+    void TopicBase::removeWalker(WalkCount* walking)
+    {
+        std::lock_guard<std::mutex> lck(mutex_);
+        std::erase(walkers_, walking);
+    }
+
+    // ── Subscribers ──
 
     void TopicBase::addSubscriber(SubscriberBase* sub)
     {
-        if (sub == nullptr)
-        {
+        std::lock_guard<std::mutex> lck(mutex_);
+        if (subscribers_.contains(sub->id_in_topic_))
             return;
-        }
+        sub->id_in_topic_ = subscribers_.insert(sub);
 
-        std::lock_guard<std::mutex> lck(mutex_sub_);
-        if (subscribers_.contains(sub->idInTopic()))
-        {
-            return;
-        }
-
-        auto idx = subscribers_.insert(sub);
-        sub->setIdInTopic(idx);
-
-        // Rebuild COW snapshot under lock
-        rebuildSubscriberSnapshot();
-    }
-
-    void TopicBase::removePublisher(PublisherBase* pub)
-    {
-        if (pub == nullptr)
-        {
-            return;
-        }
-
-        std::lock_guard<std::mutex> lck(mutex_pub_);
-        if (!publishers_.contains(pub->idInTopic()))
-        {
-            return;
-        }
-
-        publishers_.erase(pub->idInTopic());
-        pub->setIdInTopic(invalid_id);
+        // Nobody has to wait for a subscriber that arrives: a walk under way
+        // simply does not see it yet, and keeps the list it has.
+        replaceList(/*nobody_walking=*/false);
     }
 
     void TopicBase::removeSubscriber(SubscriberBase* sub)
     {
-        if (sub == nullptr)
-        {
+        std::lock_guard<std::mutex> lck(mutex_);
+        if (!subscribers_.contains(sub->id_in_topic_))
             return;
-        }
 
-        std::lock_guard<std::mutex> lck(mutex_sub_);
-        if (!subscribers_.contains(sub->idInTopic()))
-        {
-            return;
-        }
-
-        subscribers_.erase(sub->idInTopic());
-        sub->setIdInTopic(invalid_id);
-
-        // Rebuild COW snapshot under lock
-        rebuildSubscriberSnapshot();
+        closeGateAndDrain();
+        subscribers_.erase(sub->id_in_topic_);
+        sub->id_in_topic_ = detail::kNoId;
+        replaceList(/*nobody_walking=*/true);
+        gate_.open();
     }
 
-    void TopicBase::rebuildSubscriberSnapshot()
+    void TopicBase::waitForPublishers()
     {
-        // Must be called under mutex_sub_ lock
+        std::lock_guard<std::mutex> lck(mutex_);
+        closeGateAndDrain();
+        gate_.open();
+    }
 
-        // 假设 subscribers_.values() 返回可复制到 std::vector<SubscriberBase*> 的容器/值
-        auto new_vec = std::make_shared<std::vector<SubscriberBase*>>(subscribers_.values());
+    // ── The list ──
 
-        // 转成不可变快照
-        SubscriberSnapshot new_snapshot = new_vec;
+    void TopicBase::closeGateAndDrain()
+    {
+        // New walks stay out from here on (see Walk), so each count can only
+        // fall to zero and stay there.
+        gate_.shut();
+        for (auto* walking : walkers_)
+            gate_.waitEmpty(*walking);
+    }
 
-        std::atomic_store_explicit(&sub_snapshot_, new_snapshot, std::memory_order_release);
+    bool TopicBase::noWalkUnderWay() const
+    {
+        // A publisher seen idle here, after the list was replaced, picks up
+        // the new list on its next walk; it holds none now.
+        return std::all_of(walkers_.begin(), walkers_.end(), [](const WalkCount* walking)
+                           { return walking->load(std::memory_order_seq_cst) == 0; });
+    }
+
+    void TopicBase::replaceList(bool nobody_walking)
+    {
+        lists_.push_back(std::make_unique<const SubscriberList>(subscribers_.values()));
+        current_.store(lists_.back().get(), std::memory_order_seq_cst);
+
+        // The lists replaced so far go once no walk can still hold one.
+        if (nobody_walking || noWalkUnderWay())
+            lists_.erase(lists_.begin(), lists_.end() - 1);
     }
 }

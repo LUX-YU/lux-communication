@@ -6,13 +6,14 @@
 
 namespace lux::communication::transport
 {
-    UdpTransportReader::UdpTransportReader(uint16_t bind_port)
-        : recv_buf_(kMaxUdpPayload + 64) // a little extra for safety
+    UdpTransportReader::UdpTransportReader(platform::Ipv4Endpoint local)
+        : recv_buf_(kMaxUdpPayload) // a datagram that does not fit is none of ours
     {
-        sock_.setReuseAddr(true);
-        sock_.bindAny(bind_port);
-        sock_.setNonBlocking(true);
-        sock_.setRecvBufferSize(kUdpRecvBufferSize);
+        if (sock_.bind(local))
+        {
+            sock_.setNonBlocking(true);
+            sock_.setRecvBufferSize(kUdpRecvBufferSize);
+        }
     }
 
     UdpTransportReader::~UdpTransportReader() { close(); }
@@ -25,9 +26,10 @@ namespace lux::communication::transport
         if (!sock_.isValid())
             return false;
 
-        std::string src_addr;
-        uint16_t src_port = 0;
-        int n = sock_.recvFrom(recv_buf_.data(), recv_buf_.size(), src_addr, src_port);
+        platform::Ipv4Endpoint from;
+        const int n = sock_.recvFrom(recv_buf_.data(), recv_buf_.size(), from);
+        if (n == platform::UdpSocket::kTooLarge)
+            return true; // dropped, and there may be more
         if (n <= 0)
             return false;
 
@@ -42,7 +44,11 @@ namespace lux::communication::transport
             const void *frag_payload = raw + sizeof(FragmentHeader);
             size_t frag_payload_len = recv_len - sizeof(FragmentHeader);
 
-            auto result = assembler_.feed(fh, frag_payload, frag_payload_len);
+            // Address and port tell one sender's messages from another's.
+            uint32_t addr = 0;
+            std::memcpy(&addr, from.addr.bytes.data(), sizeof(addr));
+            const uint64_t sender = (static_cast<uint64_t>(addr) << 16) | from.port;
+            auto result = assembler_.feed(fh, frag_payload, frag_payload_len, sender);
             if (result && cb)
             {
                 // Reassembled: data contains FrameHeader + payload
@@ -50,12 +56,11 @@ namespace lux::communication::transport
                 {
                     FrameHeader hdr;
                     std::memcpy(&hdr, result->data.data(), sizeof(FrameHeader));
+                    if (!isValidFrame(hdr))
+                        return true; // put together correctly, but not a frame of ours
                     const void *payload = result->data.data() + sizeof(FrameHeader);
                     uint32_t payload_sz = static_cast<uint32_t>(
                         result->data.size() - sizeof(FrameHeader));
-
-                    // Mark as reassembled (bit 6)
-                    hdr.flags |= 0x40; // kFlagReassembled
 
                     cb(hdr, payload, payload_sz);
                 }

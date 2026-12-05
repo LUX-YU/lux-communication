@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package lux.communication.builtin_msgs.common_msgs;
+
+message VectorN{
+	reserved 1; // was `len`: the length is data's
+	repeated double data = 3 [packed=true];
+}

@@ -1,0 +1,14 @@
+{
+    "types": {
+        "Eigen::Matrix<double, 2, 1>":   { "proto": "lux.communication.builtin_msgs.common_msgs.Vector2",      "file": "lux/communication/builtin_msgs/common_msgs/vector2.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Matrix<double, 3, 1>":   { "proto": "lux.communication.builtin_msgs.common_msgs.Vector3",      "file": "lux/communication/builtin_msgs/common_msgs/vector3.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Matrix<double, 4, 1>":   { "proto": "lux.communication.builtin_msgs.common_msgs.Vector4",      "file": "lux/communication/builtin_msgs/common_msgs/vector4.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Matrix<double, 5, 1>":   { "proto": "lux.communication.builtin_msgs.common_msgs.Vector5",      "file": "lux/communication/builtin_msgs/common_msgs/vector5.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Matrix<double, -1, 1>":  { "proto": "lux.communication.builtin_msgs.common_msgs.VectorN",      "file": "lux/communication/builtin_msgs/common_msgs/vectorn.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Matrix<double, 3, 3>":   { "proto": "lux.communication.builtin_msgs.common_msgs.Matrix3",      "file": "lux/communication/builtin_msgs/common_msgs/matrix3.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Matrix<double, 4, 4>":   { "proto": "lux.communication.builtin_msgs.common_msgs.Matrix4",      "file": "lux/communication/builtin_msgs/common_msgs/matrix4.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Matrix<double, -1, -1>": { "proto": "lux.communication.builtin_msgs.common_msgs.MatrixN",      "file": "lux/communication/builtin_msgs/common_msgs/matrixn.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "Eigen::Quaternion<double>":     { "proto": "lux.communication.builtin_msgs.geometry_msgs.Quaternion", "file": "lux/communication/builtin_msgs/geometry_msgs/quaternion.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" },
+        "lux::communication::builtin_msgs::sensor_msgs::ImageS": { "proto": "lux.communication.builtin_msgs.sensor_msgs.Image", "file": "lux/communication/builtin_msgs/sensor_msgs/image.proto", "header": "lux/communication/codec/protobuf/builtin.hpp" }
+    }
+}

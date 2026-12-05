@@ -1,12 +1,12 @@
 /// Phase 3 — Loopback Optimization unit tests.
 ///
 /// Tests:
-///   1. FrameHeader new flags (kFlagLoaned, kFlagPooled)
+///   1. FrameHeader flags (kFlagPooled)
 ///   2. ShmRingWriter::cancelSlot — cancel + re-acquire
-///   3. LoanedMessage construct + cancel
-///   4. LoanedMessage construct + commit
-///   5. LoanedMessage move semantics
-///   6. LoanedMessage ring-full → invalid
+///   3. A ring tells its reader when the writer lets go
+///   4. A ring view never claims more bytes than a slot holds
+///   5. ShmDataPool retain / release
+///   6. ShmDataPool refuses offsets that are not its own
 ///   7. ShmDataPool layout sizes
 ///   8. ShmDataPool allocate + release basic
 ///   9. ShmDataPool ref-count → auto-free
@@ -16,15 +16,16 @@
 ///  13. HugePages TryHuge fallback
 ///  14. PoolDescriptor round-trip through ring
 
+#include "test_support.hpp"
+#include "transport_helpers.hpp"
 #include <lux/communication/transport/FrameHeader.hpp>
 #include <lux/communication/transport/ShmRingBuffer.hpp>
 #include <lux/communication/transport/ShmRingWriter.hpp>
 #include <lux/communication/transport/ShmRingReader.hpp>
-#include <lux/communication/transport/LoanedMessage.hpp>
 #include <lux/communication/transport/ShmDataPool.hpp>
-#include <lux/communication/serialization/Serializer.hpp>
+#include <lux/communication/detail/Codecs.hpp>
 #include <lux/communication/platform/SharedMemory.hpp>
-#include <lux/communication/platform/PlatformDefs.hpp>
+#include <lux/communication/platform/Process.hpp>
 
 #include <cassert>
 #include <cstring>
@@ -36,6 +37,7 @@
 #include <string>
 
 using namespace lux::communication;
+using namespace test_transport;
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -58,12 +60,12 @@ struct TestPod {
     float    y;
     double   z;
 };
-static_assert(serialization::TriviallyCopyableMsg<TestPod>);
+static_assert(TriviallyCopyableMessage<TestPod>);
 
 struct LargePod {
     char data[128 * 1024]; // 128 KB — above kPoolThreshold
 };
-static_assert(serialization::TriviallyCopyableMsg<LargePod>);
+static_assert(TriviallyCopyableMessage<LargePod>);
 
 // ─── Test 1: FrameHeader new flags ─────────────────────────────────────────────
 
@@ -71,46 +73,40 @@ void test_frame_header_new_flags() {
     std::cout << "[1] FrameHeader new flags ... ";
 
     transport::FrameHeader h;
-    CHECK(!transport::isLoaned(h));
-    CHECK(!transport::isPooled(h));
-
-    transport::setLoaned(h);
-    CHECK(transport::isLoaned(h));
     CHECK(!transport::isPooled(h));
     CHECK(transport::isValidFrame(h));
 
     transport::setPooled(h);
-    CHECK(transport::isLoaned(h));
     CHECK(transport::isPooled(h));
+    CHECK(transport::isValidFrame(h));
 
-    // Existing flags unaffected.
-    transport::setFormat(h, transport::SerializationFormat::RawMemcpy);
-    CHECK(transport::getFormat(h) == transport::SerializationFormat::RawMemcpy);
-    CHECK(transport::isLoaned(h));
+    // The payload's encoding is a field of its own, not part of the flags.
+    h.encoding = codec::EncodingId(codec::Format::Native, 1).value();
+    CHECK(transport::isValidFrame(h));
     CHECK(transport::isPooled(h));
 
     // Bit positions don't overlap.
-    CHECK((transport::kFlagLoaned & 0x1F) == 0x10);   // bit 4
-    CHECK((transport::kFlagPooled & 0x3F) == 0x20);   // bit 5
+    CHECK(transport::kFlagPooled == 0x20); // bit 5
+    CHECK((transport::kFlagPooled & (transport::kFlagPing | transport::kFlagPong)) == 0);
 
     std::cout << "OK\n";
 }
 
-// ─── Test 2: cancelSlot ────────────────────────────────────────────────────────
+// ─── Test 2: a slot not committed ────────────────────────────────────────────────────────
 
 void test_cancel_slot() {
-    std::cout << "[2] cancelSlot ... ";
+    std::cout << "[2] a slot not committed ... ";
 
-    transport::ShmRingWriter writer("test_cancel_slot_ring", 4, 4096);
+    auto writer = expectOk(transport::ShmRingWriter::create("test_cancel_slot_ring", 4, 4096));
 
     // Acquire a slot.
     void* slot1 = writer.acquireSlot();
     CHECK(slot1 != nullptr);
 
-    // Cancel it.
-    writer.cancelSlot();
+    // Not committed: no reader sees it, and the next acquire gives it again.
+    auto reader = expectOk(transport::ShmRingReader::open("test_cancel_slot_ring"));
+    CHECK(!reader.acquireReadView());
 
-    // Re-acquire should return same slot (write_seq wasn't advanced).
     void* slot2 = writer.acquireSlot();
     CHECK(slot2 != nullptr);
     CHECK(slot2 == slot1);
@@ -121,146 +117,103 @@ void test_cancel_slot() {
     std::cout << "OK\n";
 }
 
-// ─── Test 3: LoanedMessage construct + cancel ──────────────────────────────────
+// ─── Test 3: a ring tells its reader when the writer lets go ───────────────────
 
-void test_loaned_message_cancel() {
-    std::cout << "[3] LoanedMessage cancel ... ";
+void test_ring_closed_flag() {
+    std::cout << "[3] ring closed by writer ... ";
 
-    transport::ShmRingWriter writer("test_loan_cancel_ring", 4, 4096);
+    auto reader = [] {
+        auto writer = expectOk(transport::ShmRingWriter::create("test_ring_closed", 4, 4096));
+        auto r = expectOk(transport::ShmRingReader::open("test_ring_closed"));
+        CHECK(!r.closed());
 
-    transport::FrameHeader hdr;
-    hdr.topic_hash = 42;
-    hdr.seq_num = 1;
-    hdr.payload_size = sizeof(TestPod);
-    transport::setFormat(hdr, transport::SerializationFormat::RawMemcpy);
-    transport::setLoaned(hdr);
+        const uint32_t last_words = 0xC0FFEE;
+        CHECK(ringWrite(writer, &last_words, sizeof(last_words)));
+        return r; // the writer is destroyed here, with one message unread
+    }();
 
-    {
-        transport::LoanedMessage<TestPod> loan(&writer, hdr);
-        CHECK(loan.valid());
-        CHECK(loan.get() != nullptr);
+    CHECK(reader.closed());
 
-        // Fill data.
-        loan->x = 100;
-        loan->y = 2.5f;
-        loan->z = 3.14;
-
-        // Don't publish — destructor should cancel.
-    }
-
-    // Slot should be free, so acquiring should still succeed (same index).
-    void* slot = writer.acquireSlot();
-    CHECK(slot != nullptr);
-    writer.cancelSlot();
+    // What was written before the writer left is still there to read.
+    uint32_t got = 0;
+    CHECK(ringRead(reader, &got, sizeof(got)) == sizeof(got));
+    CHECK(got == 0xC0FFEE);
+    CHECK(ringRead(reader, &got, sizeof(got)) == 0);
 
     std::cout << "OK\n";
 }
 
-// ─── Test 4: LoanedMessage construct + commit ──────────────────────────────────
+// ─── Test 4: a slot never claims more bytes than it holds ──────────────────────
 
-void test_loaned_message_commit() {
-    std::cout << "[4] LoanedMessage commit ... ";
+void test_ring_view_size_is_bounded() {
+    std::cout << "[4] ring view size bounded by the slot ... ";
 
-    transport::ShmRingWriter writer("test_loan_commit_ring", 4, 4096);
-    transport::ShmRingReader reader("test_loan_commit_ring");
+    constexpr uint32_t slot_size = 4096;
+    auto writer = expectOk(transport::ShmRingWriter::create("test_ring_bounded", 4, slot_size));
+    auto reader = expectOk(transport::ShmRingReader::open("test_ring_bounded"));
 
-    transport::FrameHeader hdr;
-    hdr.topic_hash = 42;
-    hdr.seq_num = 1;
-    hdr.payload_size = sizeof(TestPod);
-    transport::setFormat(hdr, transport::SerializationFormat::RawMemcpy);
-    transport::setLoaned(hdr);
+    // A writer that lies about how much it wrote (the size field is just
+    // shared memory) must not make the reader walk off the end of the slot.
+    CHECK(writer.acquireSlot() != nullptr);
+    writer.commitSlot(64u * 1024 * 1024);
 
-    {
-        transport::LoanedMessage<TestPod> loan(&writer, hdr);
-        CHECK(loan.valid());
-        loan->x = 42;
-        loan->y = 1.5f;
-        loan->z = 9.99;
-
-        // Commit the loan (mark slot READY + advance write_seq).
-        loan.commit(static_cast<uint32_t>(sizeof(transport::FrameHeader) + sizeof(TestPod)));
-    }
-
-    // Reader should see the data.
-    auto view = reader.acquireReadView(std::chrono::milliseconds{100});
-    CHECK(view.data != nullptr);
-    CHECK(view.size >= sizeof(transport::FrameHeader) + sizeof(TestPod));
-
-    auto* read_hdr = static_cast<const transport::FrameHeader*>(view.data);
-    CHECK(transport::isLoaned(*read_hdr));
-    CHECK(read_hdr->topic_hash == 42);
-
-    const TestPod* pod = reinterpret_cast<const TestPod*>(
-        static_cast<const char*>(view.data) + sizeof(transport::FrameHeader));
-    CHECK(pod->x == 42);
-    CHECK(pod->y == 1.5f);
-    CHECK(pod->z == 9.99);
-
-    reader.releaseReadView();
+    auto view = reader.acquireReadView();
+    CHECK(static_cast<bool>(view));
+    CHECK(view.size() <= transport::maxSlotPayload(slot_size));
 
     std::cout << "OK\n";
 }
 
-// ─── Test 5: LoanedMessage move semantics ──────────────────────────────────────
+// ─── Test 5: ShmDataPool retain / release ──────────────────────────────────────
 
-void test_loaned_message_move() {
-    std::cout << "[5] LoanedMessage move ... ";
+void test_pool_retain() {
+    std::cout << "[5] ShmDataPool retain ... ";
 
-    transport::ShmRingWriter writer("test_loan_move_ring", 4, 4096);
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_retain", 1024 * 1024, 256));
 
-    transport::FrameHeader hdr;
-    hdr.topic_hash = 99;
-    hdr.seq_num = 5;
-    hdr.payload_size = sizeof(TestPod);
-    transport::setFormat(hdr, transport::SerializationFormat::RawMemcpy);
-
-    transport::LoanedMessage<TestPod> loan1(&writer, hdr);
-    CHECK(loan1.valid());
-    loan1->x = 7;
-
-    // Move construct.
-    transport::LoanedMessage<TestPod> loan2(std::move(loan1));
-    CHECK(!loan1.valid());
-    CHECK(loan2.valid());
-    CHECK(loan2->x == 7);
-
-    // Move assign.
-    transport::LoanedMessage<TestPod> loan3;
-    CHECK(!loan3.valid());
-    loan3 = std::move(loan2);
-    CHECK(!loan2.valid());
-    CHECK(loan3.valid());
-    CHECK(loan3->x == 7);
-
-    // Let loan3 destruct — should cancel safely.
+    // The publisher's pattern: one reference of its own while it hands the
+    // block to each reader, dropped once every reader has its own.
+    auto block = pool.allocate(1024, 1);
+    CHECK(block.payload != nullptr);
+    pool.retain(block.pool_offset); // reader A
+    pool.retain(block.pool_offset); // reader B
+    pool.release(block.pool_offset); // the publisher's own
+    CHECK(pool.allocatedBytes() > 0);
+    pool.release(block.pool_offset); // reader A
+    CHECK(pool.allocatedBytes() > 0);
+    pool.release(block.pool_offset); // reader B: last one, block is freed
+    CHECK(pool.allocatedBytes() == 0);
 
     std::cout << "OK\n";
 }
 
-// ─── Test 6: LoanedMessage ring full → invalid ────────────────────────────────
+// ─── Test 6: ShmDataPool refuses offsets that are not its own ──────────────────
 
-void test_loaned_message_ring_full() {
-    std::cout << "[6] LoanedMessage ring-full ... ";
+void test_pool_rejects_foreign_offsets() {
+    std::cout << "[6] ShmDataPool rejects foreign offsets ... ";
 
-    // Ring of 2 slots.
-    transport::ShmRingWriter writer("test_loan_full_ring", 2, 4096);
+    constexpr uint64_t capacity = 1024 * 1024;
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_foreign", capacity, 256));
 
-    transport::FrameHeader hdr;
-    hdr.payload_size = sizeof(TestPod);
+    auto block = pool.allocate(1024, 1);
+    CHECK(block.payload != nullptr);
+    const uint64_t allocated = pool.allocatedBytes();
 
-    // Fill both slots.
-    transport::LoanedMessage<TestPod> loan1(&writer, hdr);
-    CHECK(loan1.valid());
-    loan1.commit(static_cast<uint32_t>(sizeof(transport::FrameHeader) + sizeof(TestPod)));
+    // Reads: the range must lie inside the pool.
+    CHECK(pool.read(block.pool_offset, 1024) == block.payload);
+    CHECK(pool.read(0, 16) == nullptr);                          // the pool header
+    CHECK(pool.read(block.pool_offset, 2 * 1024 * 1024) == nullptr); // runs past the end
+    CHECK(pool.read(64 * capacity, 16) == nullptr);              // far outside
 
-    transport::LoanedMessage<TestPod> loan2(&writer, hdr);
-    CHECK(loan2.valid());
-    loan2.commit(static_cast<uint32_t>(sizeof(transport::FrameHeader) + sizeof(TestPod)));
+    // References: an offset that cannot be a block's is ignored, not written through.
+    pool.release(3);
+    pool.release(64 * capacity);
+    pool.release(block.pool_offset + 1); // misaligned
+    pool.retain(64 * capacity);
+    CHECK(pool.allocatedBytes() == allocated);
 
-    // Third loan should fail.
-    transport::LoanedMessage<TestPod> loan3(&writer, hdr);
-    CHECK(!loan3.valid());
+    pool.release(block.pool_offset);
+    CHECK(pool.allocatedBytes() == 0);
 
     std::cout << "OK\n";
 }
@@ -285,7 +238,7 @@ void test_pool_alloc_release() {
     std::cout << "[8] ShmDataPool alloc/release ... ";
 
     // 1 MB pool, min block 256B.
-    transport::ShmDataPool pool("test_pool_alloc", 1024 * 1024, 256);
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_alloc", 1024 * 1024, 256));
 
     CHECK(pool.capacity() == 1024 * 1024);
     CHECK(pool.allocatedBytes() == 0);
@@ -294,20 +247,19 @@ void test_pool_alloc_release() {
     auto result = pool.allocate(1024, 1);
     CHECK(result.payload != nullptr);
     CHECK(result.pool_offset > 0);
-    CHECK(result.ref_count_offset > 0);
     CHECK(pool.allocatedBytes() > 0);
 
     // Write some data.
     std::memset(result.payload, 0xAB, 1024);
 
     // Read it back.
-    const void* read_ptr = pool.read(result.pool_offset);
+    const void* read_ptr = pool.read(result.pool_offset, 1024);
     CHECK(read_ptr != nullptr);
     CHECK(read_ptr == result.payload);
 
     // Release (ref_count goes from 1 to 0 → block freed).
     uint64_t alloc_before = pool.allocatedBytes();
-    pool.release(result.ref_count_offset);
+    pool.release(result.pool_offset);
     CHECK(pool.allocatedBytes() < alloc_before);
 
     std::cout << "OK\n";
@@ -318,7 +270,7 @@ void test_pool_alloc_release() {
 void test_pool_refcount() {
     std::cout << "[9] ShmDataPool refcount ... ";
 
-    transport::ShmDataPool pool("test_pool_refcount", 1024 * 1024, 256);
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_refcount", 1024 * 1024, 256));
 
     // ref_count = 3.
     auto result = pool.allocate(512, 3);
@@ -327,15 +279,15 @@ void test_pool_refcount() {
     CHECK(alloc_after > 0);
 
     // Release 1st — still allocated.
-    pool.release(result.ref_count_offset);
+    pool.release(result.pool_offset);
     CHECK(pool.allocatedBytes() == alloc_after);
 
     // Release 2nd — still allocated.
-    pool.release(result.ref_count_offset);
+    pool.release(result.pool_offset);
     CHECK(pool.allocatedBytes() == alloc_after);
 
     // Release 3rd — freed.
-    pool.release(result.ref_count_offset);
+    pool.release(result.pool_offset);
     CHECK(pool.allocatedBytes() < alloc_after);
 
     std::cout << "OK\n";
@@ -347,7 +299,7 @@ void test_pool_full() {
     std::cout << "[10] ShmDataPool full ... ";
 
     // Small pool: 512 bytes (very tight).
-    transport::ShmDataPool pool("test_pool_full", 512, 64);
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_full", 512, 64));
 
     // Try to allocate more than the pool can hold.
     auto r1 = pool.allocate(400, 1);
@@ -358,11 +310,11 @@ void test_pool_full() {
     CHECK(r2.payload == nullptr);
 
     // Release first, then second should succeed.
-    pool.release(r1.ref_count_offset);
+    pool.release(r1.pool_offset);
     auto r3 = pool.allocate(400, 1);
     CHECK(r3.payload != nullptr);
 
-    pool.release(r3.ref_count_offset);
+    pool.release(r3.pool_offset);
 
     std::cout << "OK\n";
 }
@@ -372,7 +324,7 @@ void test_pool_full() {
 void test_pool_concurrent_release() {
     std::cout << "[11] ShmDataPool concurrent release ... ";
 
-    transport::ShmDataPool pool("test_pool_concurrent", 1024 * 1024, 256);
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_concurrent", 1024 * 1024, 256));
 
     constexpr int N = 4;
     auto result = pool.allocate(1024, N);
@@ -383,7 +335,7 @@ void test_pool_concurrent_release() {
     std::vector<std::thread> threads;
     threads.reserve(N);
     for (int i = 0; i < N; ++i) {
-        threads.emplace_back([&pool, rc_offset = result.ref_count_offset]() {
+        threads.emplace_back([&pool, rc_offset = result.pool_offset]() {
             pool.release(rc_offset);
         });
     }
@@ -401,7 +353,7 @@ void test_pool_split() {
     std::cout << "[12] ShmDataPool split ... ";
 
     // 64KB pool.
-    transport::ShmDataPool pool("test_pool_split", 64 * 1024, 256);
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_split", 64 * 1024, 256));
 
     // Allocate a small block.
     auto r1 = pool.allocate(1024, 1);
@@ -415,11 +367,11 @@ void test_pool_split() {
     // Both should be readable.
     std::memset(r1.payload, 0x11, 1024);
     std::memset(r2.payload, 0x22, 1024);
-    CHECK(static_cast<const uint8_t*>(pool.read(r1.pool_offset))[0] == 0x11);
-    CHECK(static_cast<const uint8_t*>(pool.read(r2.pool_offset))[0] == 0x22);
+    CHECK(static_cast<const uint8_t*>(pool.read(r1.pool_offset, 1))[0] == 0x11);
+    CHECK(static_cast<const uint8_t*>(pool.read(r2.pool_offset, 1))[0] == 0x22);
 
-    pool.release(r1.ref_count_offset);
-    pool.release(r2.ref_count_offset);
+    pool.release(r1.pool_offset);
+    pool.release(r2.pool_offset);
 
     std::cout << "OK\n";
 }
@@ -429,30 +381,27 @@ void test_pool_split() {
 void test_huge_pages_fallback() {
     std::cout << "[13] HugePages TryHuge fallback ... ";
 
-    const std::string name = platform::shmPlatformName("test_huge_try");
+    const std::string name = "test_huge_try";
 
     // TryHuge should succeed even without huge page privileges (graceful fallback).
-    auto* seg = platform::SharedMemorySegment::open(
+    auto seg = platform::SharedMemorySegment::open(
         name, 4 * 1024 * 1024, true, platform::HugePageOption::TryHuge);
     CHECK(seg != nullptr);
     CHECK(seg->data() != nullptr);
     CHECK(seg->size() >= 4 * 1024 * 1024);
 
-    // isHugePage() may be true or false depending on system config.
-    // We just verify it doesn't crash.
-    [[maybe_unused]] bool huge = seg->isHugePage();
+    // (Whether it got huge pages depends on the system's configuration.)
 
     seg->unlink();
-    delete seg;
+    seg.reset();
 
     // None mode should also work (existing behaviour).
-    auto* seg2 = platform::SharedMemorySegment::open(
-        platform::shmPlatformName("test_huge_none"), 4096, true,
+    auto seg2 = platform::SharedMemorySegment::open(
+        "test_huge_none", 4096, true,
         platform::HugePageOption::None);
     CHECK(seg2 != nullptr);
-    CHECK(!seg2->isHugePage());
     seg2->unlink();
-    delete seg2;
+    seg2.reset();
 
     std::cout << "OK\n";
 }
@@ -462,22 +411,21 @@ void test_huge_pages_fallback() {
 void test_pool_descriptor_ring_roundtrip() {
     std::cout << "[14] PoolDescriptor ring roundtrip ... ";
 
-    transport::ShmRingWriter writer("test_pool_desc_ring", 4, 4096);
-    transport::ShmRingReader reader("test_pool_desc_ring");
+    auto writer = expectOk(transport::ShmRingWriter::create("test_pool_desc_ring", 4, 4096));
+    auto reader = expectOk(transport::ShmRingReader::open("test_pool_desc_ring"));
 
     // Build frame header with kFlagPooled set.
     transport::FrameHeader hdr;
     hdr.topic_hash   = 12345;
-    hdr.seq_num      = 1;
+    hdr.publisher      = 1;
     hdr.payload_size = sizeof(transport::PoolDescriptor);
-    transport::setFormat(hdr, transport::SerializationFormat::RawMemcpy);
+    hdr.encoding = codec::EncodingId(codec::Format::Native, 1).value();
     transport::setPooled(hdr);
 
     // Build descriptor.
     transport::PoolDescriptor desc;
     desc.pool_offset      = 0x1000;
     desc.data_size        = 65536;
-    desc.ref_count_offset = 0x0044;
 
     // Write to ring.
     void* slot = writer.acquireSlot();
@@ -487,22 +435,20 @@ void test_pool_descriptor_ring_roundtrip() {
     writer.commitSlot(static_cast<uint32_t>(sizeof(hdr) + sizeof(desc)));
 
     // Read from ring.
-    auto view = reader.acquireReadView(std::chrono::milliseconds{100});
-    CHECK(view.data != nullptr);
+    auto view = reader.acquireReadView(); // committed above: there
+    CHECK(view.data() != nullptr);
 
-    auto* read_hdr = static_cast<const transport::FrameHeader*>(view.data);
+    auto* read_hdr = static_cast<const transport::FrameHeader*>(view.data());
     CHECK(transport::isPooled(*read_hdr));
-    CHECK(!transport::isLoaned(*read_hdr));
     CHECK(read_hdr->topic_hash == 12345);
     CHECK(read_hdr->payload_size == sizeof(transport::PoolDescriptor));
 
     const auto* read_desc = reinterpret_cast<const transport::PoolDescriptor*>(
-        static_cast<const char*>(view.data) + sizeof(transport::FrameHeader));
+        static_cast<const char*>(view.data()) + sizeof(transport::FrameHeader));
     CHECK(read_desc->pool_offset == 0x1000);
     CHECK(read_desc->data_size == 65536);
-    CHECK(read_desc->ref_count_offset == 0x0044);
 
-    reader.releaseReadView();
+    view.release();
 
     std::cout << "OK\n";
 }
@@ -514,10 +460,10 @@ int main() {
 
     test_frame_header_new_flags();
     test_cancel_slot();
-    test_loaned_message_cancel();
-    test_loaned_message_commit();
-    test_loaned_message_move();
-    test_loaned_message_ring_full();
+    test_ring_closed_flag();
+    test_ring_view_size_is_bounded();
+    test_pool_retain();
+    test_pool_rejects_foreign_offsets();
     test_pool_layout();
     test_pool_alloc_release();
     test_pool_refcount();

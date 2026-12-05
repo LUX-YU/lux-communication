@@ -1,0 +1,14 @@
+{
+    "types": {
+        "Eigen::Matrix<double, 2, 1>":   { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.Vector2",      "file": "lux/communication/builtin_msgs/common_msgs/vector2.fbs",      "struct": true, "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Matrix<double, 3, 1>":   { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.Vector3",      "file": "lux/communication/builtin_msgs/common_msgs/vector3.fbs",      "struct": true, "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Matrix<double, 4, 1>":   { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.Vector4",      "file": "lux/communication/builtin_msgs/common_msgs/vector4.fbs",      "struct": true, "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Matrix<double, 5, 1>":   { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.Vector5",      "file": "lux/communication/builtin_msgs/common_msgs/vector5.fbs",      "struct": true, "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Matrix<double, -1, 1>":  { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.VectorN",      "file": "lux/communication/builtin_msgs/common_msgs/vectorn.fbs",                      "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Matrix<double, 3, 3>":   { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.Matrix3",      "file": "lux/communication/builtin_msgs/common_msgs/matrix3.fbs",      "struct": true, "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Matrix<double, 4, 4>":   { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.Matrix4",      "file": "lux/communication/builtin_msgs/common_msgs/matrix4.fbs",      "struct": true, "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Matrix<double, -1, -1>": { "fbs": "lux.communication.builtin_msgs.common_msgs.fbs.MatrixN",      "file": "lux/communication/builtin_msgs/common_msgs/matrixn.fbs",                      "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "Eigen::Quaternion<double>":     { "fbs": "lux.communication.builtin_msgs.geometry_msgs.fbs.Quaternion", "file": "lux/communication/builtin_msgs/geometry_msgs/quaternion.fbs", "struct": true, "header": "lux/communication/codec/flatbuffers/builtin.hpp" },
+        "lux::communication::builtin_msgs::sensor_msgs::ImageS": { "fbs": "lux.communication.builtin_msgs.sensor_msgs.fbs.Image", "file": "lux/communication/builtin_msgs/sensor_msgs/image.fbs", "header": "lux/communication/codec/flatbuffers/builtin.hpp" }
+    }
+}

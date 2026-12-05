@@ -1,8 +1,0 @@
-syntax = "proto3";
-
-package lux.communication.builtin_msgs.common_msgs;
-
-message Timestamp {
-    optional uint64 secs  = 1;
-    optional uint64 nsecs = 2;
-}

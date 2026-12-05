@@ -1,17 +1,16 @@
 #pragma once
-#include <lux/communication/visibility.h>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
 
-namespace lux::communication::builtin_msgs
-{
-	class pb_st_converter;
-}
+#include <lux/communication/builtin_msgs/visibility.h>
 
 namespace lux::communication::builtin_msgs::sensor_msgs
 {
-	class LUX_COMMUNICATION_PUBLIC ImageS
+	class LUX_BUILTIN_MSGS_PUBLIC ImageS
 	{
 	public:
-		friend class ::lux::communication::builtin_msgs::pb_st_converter;
 		ImageS();
 		explicit ImageS(const char* path);
 		// Allocate an UNINITIALIZED width*height*channels 8-bit buffer that the
@@ -42,11 +41,56 @@ namespace lux::communication::builtin_msgs::sensor_msgs
 		const void* data() const;
 		void* data();
 
+		/// How many bytes an image of this shape holds; nothing when no
+		/// image has this shape (a negative side, an element size below 1,
+		/// more bytes than can be addressed).
+		static std::optional<size_t> byteSize(int width, int height, int channels, int element_size);
+
+		/// The bytes behind data(); 0 when the image has no pixels.
+		size_t sizeBytes() const;
+
+		/// Become an image of this shape whose pixels are still to be
+		/// written (through data()).  The buffer is reused when the image
+		/// already has this shape.  False — and the image is empty then —
+		/// when no image has this shape, or there is no memory for it.
+		bool allocate(int width, int height, int channels, int element_size = 1);
+
+		/// Become an image of this shape with these @p size bytes as its
+		/// pixels — what every wire format reads into.  The bytes come from
+		/// another process or machine, so they must be exactly what the shape
+		/// calls for: otherwise (or with no memory for them) the image is
+		/// empty and false comes back.  No bytes at all make an empty image.
+		bool assign(int width, int height, int channels, int element_size, const void* bytes, size_t size);
+
 	private:
+		/// load() and loadNative(): @p keep_depth keeps 16-bit PNGs 16-bit.
+		bool decode(const char* path, bool keep_depth);
+
 		int		_width{ 0 };
 		int		_height{ 0 };
 		int		_channels{ 0 };
 		int		_element_size{ 1 };   // bytes per channel element (1=8U,2=16U,4=32F)
 		void*	_data{ nullptr };
 	};
+
+	// ── What the communication library looks for (found by ADL) ──
+
+	/// The name of the message, the same in every build and format.
+	constexpr std::string_view lux_message_name(const ImageS*) noexcept
+	{
+		return "lux.communication.builtin_msgs.sensor_msgs.Image";
+	}
+
+	/// The image as bytes for another process: its shape, then its pixels
+	/// as they lie in memory.  Reading checks that the two agree.
+	LUX_BUILTIN_MSGS_PUBLIC size_t lux_serialized_size(const ImageS& image);
+	LUX_BUILTIN_MSGS_PUBLIC size_t lux_serialize(const ImageS& image, void* dst, size_t max);
+	LUX_BUILTIN_MSGS_PUBLIC bool   lux_deserialize(ImageS& image, const void* src, size_t len);
+
+	/// Which form those bytes have: to be changed whenever lux_serialize
+	/// writes something an older lux_deserialize would misread.
+	constexpr uint64_t lux_serialize_fingerprint(const ImageS*) noexcept
+	{
+		return 1;
+	}
 }

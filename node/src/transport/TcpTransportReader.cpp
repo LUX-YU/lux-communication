@@ -1,20 +1,21 @@
 #include "lux/communication/transport/TcpTransportReader.hpp"
 #include "lux/communication/transport/NetConstants.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>
 
 namespace lux::communication::transport
 {
 
     TcpTransportReader::TcpTransportReader(
-        const std::string &remote_addr, uint16_t remote_port,
+        platform::Ipv4Endpoint remote,
         uint64_t topic_hash, uint64_t type_hash,
-        uint32_t local_pid, const std::string &hostname)
-        : remote_addr_(remote_addr), remote_port_(remote_port),
-          topic_hash_(topic_hash), type_hash_(type_hash),
-          local_pid_(local_pid), hostname_(hostname),
-          last_recv_time_(std::chrono::steady_clock::now())
+        uint64_t receiver, uint64_t encoding)
+        : remote_(remote),
+          topic_hash_(topic_hash), type_hash_(type_hash), encoding_(encoding),
+          receiver_(receiver)
     {
         header_buf_.reserve(sizeof(FrameHeader));
     }
@@ -24,47 +25,105 @@ namespace lux::communication::transport
     TcpTransportReader::TcpTransportReader(TcpTransportReader &&) noexcept = default;
     TcpTransportReader &TcpTransportReader::operator=(TcpTransportReader &&) noexcept = default;
 
-    bool TcpTransportReader::connect()
+    void TcpTransportReader::connectAsync(std::chrono::milliseconds timeout)
     {
-        if (!sock_.connect(remote_addr_, remote_port_))
-            return false;
+        close();
+        deadline_ = std::chrono::steady_clock::now() + timeout;
+        response_got_ = 0;
 
+        using Connecting = platform::TcpSocket::Connecting;
+        switch (sock_.connectAsync(remote_))
+        {
+        case Connecting::InProgress:
+            state_ = State::Connecting;
+            break;
+        case Connecting::Done:
+            greet();
+            break;
+        case Connecting::Failed:
+            fail();
+            break;
+        }
+    }
+
+    void TcpTransportReader::greet()
+    {
         sock_.setNoDelay(true);
         sock_.setSendBufferSize(kTcpBufferSize);
         sock_.setRecvBufferSize(kTcpBufferSize);
 
-        // ── Send handshake request ──
         HandshakeRequest req{};
         req.topic_hash = topic_hash_;
         req.type_hash = type_hash_;
-        req.subscriber_pid = local_pid_;
-        req.setHostname(hostname_.c_str());
+        req.encoding = encoding_;
+        req.receiver = receiver_;
 
-        if (!sock_.sendAll(&req, sizeof(req)))
+        // The first bytes on a connection that has just been made: the send
+        // buffer is empty and takes all of them, or something is wrong.
+        if (sock_.trySend(&req, sizeof(req)) != static_cast<int>(sizeof(req)))
+            fail();
+        else
+            state_ = State::Greeting;
+    }
+
+    void TcpTransportReader::fail()
+    {
+        sock_.close();
+        state_ = State::Failed;
+    }
+
+    TcpTransportReader::State TcpTransportReader::advance()
+    {
+        using Connecting = platform::TcpSocket::Connecting;
+
+        if (state_ == State::Connecting)
         {
-            sock_.close();
-            return false;
+            switch (sock_.connectResult())
+            {
+            case Connecting::InProgress:
+                break;
+            case Connecting::Done:
+                greet();
+                break;
+            case Connecting::Failed:
+                fail();
+                break;
+            }
         }
 
-        // ── Receive handshake response ──
-        HandshakeResponse resp{};
-        if (!sock_.recvAll(&resp, sizeof(resp)))
+        if (state_ == State::Greeting)
         {
-            sock_.close();
-            return false;
-        }
-        if (resp.magic != kHandshakeMagic || resp.accepted != 1)
-        {
-            sock_.close();
-            return false;
+            auto *bytes = reinterpret_cast<uint8_t *>(&response_);
+            const int n = sock_.tryRecv(bytes + response_got_, sizeof(response_) - response_got_);
+            if (n < 0)
+            {
+                fail(); // closed without an answer
+            }
+            else if (n > 0)
+            {
+                response_got_ += static_cast<size_t>(n);
+                if (response_got_ == sizeof(response_))
+                {
+                    // (A refusal says why in reject_reason: for whoever reads the bytes.)
+                    if (response_.magic == kHandshakeMagic && response_.version == kHandshakeVersion &&
+                        response_.accepted == 1)
+                    {
+                        state_ = State::Connected;
+                    }
+                    else
+                    {
+                        fail();
+                    }
+                }
+            }
+            // n == 0: nothing yet
         }
 
-        // Switch to non-blocking for polling after handshake
-        sock_.setNonBlocking(true);
+        if ((state_ == State::Connecting || state_ == State::Greeting) &&
+            std::chrono::steady_clock::now() > deadline_)
+            fail();
 
-        connected_ = true;
-        last_recv_time_ = std::chrono::steady_clock::now();
-        return true;
+        return state_;
     }
 
     void TcpTransportReader::onDataReady(FrameCallback cb)
@@ -73,19 +132,12 @@ namespace lux::communication::transport
         uint8_t tmp[8192];
         while (true)
         {
-            int n = sock_.recv(tmp, sizeof(tmp));
+            const int n = sock_.tryRecv(tmp, sizeof(tmp));
+            if (n < 0)
+                state_ = State::Failed; // closed by the publisher, or broken
             if (n <= 0)
-            {
-                if (n == 0)
-                {
-                    // Peer closed
-                    connected_ = false;
-                }
                 break;
-            }
 
-            // Any successful recv updates the liveness timestamp.
-            last_recv_time_ = std::chrono::steady_clock::now();
 
             size_t pos = 0;
             while (pos < static_cast<size_t>(n))
@@ -103,10 +155,12 @@ namespace lux::communication::transport
                         std::memcpy(&pending_hdr_, header_buf_.data(), sizeof(FrameHeader));
                         header_buf_.clear();
 
-                        if (!isValidFrame(pending_hdr_))
+                        // A header that is not ours, or that announces more
+                        // than any message may be: nothing after it on this
+                        // stream can be trusted.
+                        if (!isValidFrame(pending_hdr_) || pending_hdr_.payload_size > kMaxTcpMsgSize)
                         {
-                            // Bad header — close
-                            connected_ = false;
+                            state_ = State::Failed;
                             return;
                         }
 
@@ -133,8 +187,11 @@ namespace lux::communication::transport
                         }
                         else
                         {
+                            // Room for what the header announces, but only so
+                            // much on its word alone: the rest is added as the
+                            // bytes arrive.
                             payload_buf_.clear();
-                            payload_buf_.reserve(pending_hdr_.payload_size);
+                            payload_buf_.reserve(std::min(pending_hdr_.payload_size, kTcpReserveStep));
                             recv_state_ = RecvState::ReadingPayload;
                         }
                     }
@@ -160,16 +217,6 @@ namespace lux::communication::transport
         }
     }
 
-    bool TcpTransportReader::pollOnce(FrameCallback cb)
-    {
-        bool delivered = false;
-        onDataReady([&](const FrameHeader &hdr, const void *payload, uint32_t sz)
-                    {
-        delivered = true;
-        if (cb) cb(hdr, payload, sz); });
-        return delivered;
-    }
-
     platform::socket_t TcpTransportReader::nativeFd() const
     {
         return sock_.nativeFd();
@@ -178,20 +225,18 @@ namespace lux::communication::transport
     void TcpTransportReader::sendPong()
     {
         FrameHeader pong = makeControlFrame(kFlagPong);
-        // Best-effort: if the send fails we'll be GC'd by timeout anyway.
-        sock_.sendAll(&pong, sizeof(pong));
-    }
-
-    bool TcpTransportReader::isTimedOut(std::chrono::milliseconds timeout) const
-    {
-        auto elapsed = std::chrono::steady_clock::now() - last_recv_time_;
-        return elapsed > timeout;
+        // Best effort: a Pong that cannot go now is one the publisher
+        // misses; the next Ping asks again.
+        (void)sock_.trySend(&pong, sizeof(pong));
     }
 
     void TcpTransportReader::close()
     {
         sock_.close();
-        connected_ = false;
+        state_ = State::Idle;
+        recv_state_ = RecvState::ReadingHeader;
+        header_buf_.clear();
+        payload_buf_.clear();
     }
 
 } // namespace lux::communication::transport

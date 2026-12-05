@@ -1,73 +1,67 @@
 #include "lux/communication/transport/UdpTransportWriter.hpp"
+#include "lux/communication/transport/FragmentHeader.hpp"
 #include "lux/communication/transport/NetConstants.hpp"
 
-#include <cstring>
-#include <vector>
+#include <algorithm>
 
 namespace lux::communication::transport
 {
-    UdpTransportWriter::UdpTransportWriter(const std::string &dest_addr, uint16_t dest_port)
-        : dest_addr_(dest_addr), dest_port_(dest_port)
+    UdpTransportWriter::UdpTransportWriter(platform::Ipv4Endpoint to) : to_(to)
     {
-        frag_sender_ = std::make_unique<FragmentSender>(sock_);
+        sock_.open();
     }
 
     UdpTransportWriter::~UdpTransportWriter() { close(); }
 
-    UdpTransportWriter::UdpTransportWriter(UdpTransportWriter &&o) noexcept
-        : sock_(std::move(o.sock_)),
-          dest_addr_(std::move(o.dest_addr_)),
-          dest_port_(o.dest_port_),
-          frag_sender_(std::move(o.frag_sender_)),
-          next_group_id_(o.next_group_id_.load(std::memory_order_relaxed))
+    bool UdpTransportWriter::send(const FrameHeader &hdr, const void *payload, uint32_t payload_size)
     {
-    }
-
-    UdpTransportWriter &UdpTransportWriter::operator=(UdpTransportWriter &&o) noexcept
-    {
-        if (this != &o)
+        if (sizeof(FrameHeader) + payload_size <= kMaxUdpPayload)
         {
-            close();
-            sock_ = std::move(o.sock_);
-            dest_addr_ = std::move(o.dest_addr_);
-            dest_port_ = o.dest_port_;
-            frag_sender_ = std::move(o.frag_sender_);
-            next_group_id_.store(o.next_group_id_.load(std::memory_order_relaxed),
-                                 std::memory_order_relaxed);
+            const platform::IoVec iov[2] = {{&hdr, sizeof(FrameHeader)}, {payload, payload_size}};
+            return sock_.sendToV(iov, 2, to_) >= 0;
         }
-        return *this;
+        return sendFragments(hdr, payload, payload_size);
     }
 
-    bool UdpTransportWriter::send(const FrameHeader &hdr,
-                                  const void *payload, uint32_t payload_size)
+    bool UdpTransportWriter::sendFragments(const FrameHeader &hdr, const void *payload, uint32_t payload_size)
     {
-        const size_t total = sizeof(FrameHeader) + payload_size;
+        // The message is the frame header followed by the payload; each
+        // fragment carries the next kMaxFragPayload bytes of it, which may
+        // take in the end of the header and the start of the payload.
+        const size_t len = sizeof(FrameHeader) + payload_size;
+        if (len > kMaxFragmentedMsgSize)
+            return false;
 
-        if (total <= kMaxUdpPayload)
+        FragmentHeader fh{};
+        fh.frag_magic = kFragmentMagic;
+        fh.group_id = next_group_id_.fetch_add(1, std::memory_order_relaxed);
+        fh.total_fragments = static_cast<uint16_t>((len + kMaxFragPayload - 1) / kMaxFragPayload);
+        fh.total_msg_size = static_cast<uint32_t>(len);
+        fh.topic_hash = hdr.topic_hash;
+
+        const auto *head = reinterpret_cast<const uint8_t *>(&hdr);
+        const auto *body = static_cast<const uint8_t *>(payload);
+        size_t offset = 0;
+        for (uint16_t i = 0; i < fh.total_fragments; ++i)
         {
-            // ── Fast path: single datagram via scatter-gather ──
-            platform::IoVec iov[2] = {
-                {&hdr, sizeof(FrameHeader)},
-                {payload, payload_size}};
-            int n = sock_.sendToV(iov, 2, dest_addr_, dest_port_);
-            return n >= 0;
+            const size_t end = std::min(len, offset + kMaxFragPayload);
+            fh.seq_in_group = i;
+
+            platform::IoVec iov[3];
+            int parts = 0;
+            iov[parts++] = {&fh, sizeof(fh)};
+            if (offset < sizeof(FrameHeader))
+                iov[parts++] = {head + offset, std::min(end, sizeof(FrameHeader)) - offset};
+            if (end > sizeof(FrameHeader))
+            {
+                const size_t from = std::max(offset, sizeof(FrameHeader)) - sizeof(FrameHeader);
+                iov[parts++] = {body + from, end - sizeof(FrameHeader) - from};
+            }
+            if (sock_.sendToV(iov, parts, to_) < 0)
+                return false;
+            offset = end;
         }
-
-        // ── Slow path: fragmentation ──
-        // Build a contiguous buffer of FrameHeader + payload
-        std::vector<uint8_t> buf(total);
-        std::memcpy(buf.data(), &hdr, sizeof(FrameHeader));
-        if (payload_size > 0)
-            std::memcpy(buf.data() + sizeof(FrameHeader), payload, payload_size);
-
-        uint32_t gid = next_group_id_.fetch_add(1, std::memory_order_relaxed);
-        return frag_sender_->send(gid, buf.data(), total, hdr.topic_hash,
-                                  dest_addr_, dest_port_);
-    }
-
-    int UdpTransportWriter::sendRaw(const void *data, size_t len)
-    {
-        return sock_.sendTo(data, len, dest_addr_, dest_port_);
+        return true;
     }
 
     void UdpTransportWriter::close()

@@ -1,0 +1,19 @@
+# ThreadSanitizer suppressions for the tests: two patterns inside moodycamel's
+# ConcurrentQueue that TSan reports and that are not races.  Use with
+#   TSAN_OPTIONS="suppressions=<this file>"
+# Kept narrow: each names the moodycamel function the report always runs through.
+
+# 1. One queue, several consumers (a Reentrant subscriber on a
+#    MultiThreadedExecutor, KeepLast dropping the oldest on the publishing
+#    thread, stop() discarding what is queued).  The consumer reads the slot
+#    after a relaxed load of the tail and atomic_thread_fence(acquire), which
+#    pairs with the producer's release store of the tail.  GCC's TSan does not
+#    model a fence on its own, so it sees the slot written and read with
+#    nothing in between.  (Design doc §43, group 3 item 10.)
+race:moodycamel::ConcurrentQueue*::ImplicitProducer::dequeue
+
+# 2. A thread that enqueued exits while the queue is being destroyed: the
+#    exit hook skips the queue (relaxed load of `inactive`), which the
+#    destructor has set.  Formally a race on that flag, never a use of freed
+#    memory.  (Design doc §43, group 3 item 12.)
+race:moodycamel::ConcurrentQueue*::implicit_producer_thread_exited

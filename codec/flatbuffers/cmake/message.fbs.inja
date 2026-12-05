@@ -1,0 +1,38 @@
+{# One .fbs file per message header.
+
+    Data besides the reflection of the header: `custom`, written by
+    lux_target_add_flatbuffers_messages —
+      files    this header (by its logical path) -> { header, fbs_package: the namespace of this file,
+                                                        fbs: this file's own path, as others include it }
+      types    C++ type id -> { fbs: full type name, file: where it is defined,
+                                name: (enums) the name inside its namespace }
+      scalars / signed / unsigned   as for .proto
+
+    Every message is a table (a table can be the root of a buffer, and can
+    hold anything); the fixed-size leaf types it is built from are structs,
+    stored inline.  Fields are written in the order they are declared — the
+    order of their numbers, which is checked when the build is configured —
+    and take their place in the table by that order.  The type of a
+    flatbuffers field follows from the C++ type alone.
+
+    A file is included once, however many fields use it: `seen` collects the
+    ones already written, between bars. #}{% set file = at(custom.files, logical_path) %}// Generated from {{ file.header }} when the project was built
+// (lux_target_add_flatbuffers_messages).  Do not edit: change the struct.
+{% set seen = "|" %}{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% set needs = "" %}{% if t.__kind == "BuiltinType" %}{% else if existsIn(custom.scalars, field.type_id) %}{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}{% set needs = at(at(custom.types, type_argument_type_id(field.type_id, 0)), "file") %}{% else %}{% set needs = at(at(custom.types, field.type_id), "file") %}{% endif %}{% if needs != "" and needs != file.fbs and replace(seen, "|" + needs + "|", "|") == seen %}include "{{ needs }}";
+{% set seen = seen + needs + "|" %}{% endif %}{% endif %}{% endfor %}{% endfor %}
+namespace {{ file.fbs_package }};
+
+{% for decl_index in marked_enum_decls %}{% set decl = decl_from_index(decl_index) %}// {{ decl.fq_name }}
+enum {{ at(at(custom.types, decl.fq_name), "name") }} : int {
+{% for e in decl.enumerators %}    {{ e.name }} = {{ e.signed_value }}{% if not loop.is_last %},{% endif %}
+{% endfor %}}
+
+{% endfor %}{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% set message = annotation_get(decl, "name") %}// {{ decl.fq_name }}
+table {{ message }} {
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% if t.__kind == "BuiltinType" %}    {{ field.name }}:{% if t.id == "bool" %}bool{% else if t.id == "float" %}float{% else if t.id == "double" %}double{% else if existsIn(custom.unsigned, t.id) %}{% if t.size == 8 %}uint64{% else if t.size == 4 %}uint32{% else if t.size == 2 %}uint16{% else %}uint8{% endif %}{% else if existsIn(custom.signed, t.id) %}{% if t.size == 8 %}int64{% else if t.size == 4 %}int32{% else if t.size == 2 %}int16{% else %}int8{% endif %}{% else %}UNSUPPORTED_BUILTIN_TYPE{% endif %};
+{% else if existsIn(custom.scalars, field.type_id) %}    {{ field.name }}:{{ at(custom.scalars, field.type_id) }};
+{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}    {{ field.name }}:[{{ at(at(custom.types, type_argument_type_id(field.type_id, 0)), "fbs") }}];
+{% else %}    {{ field.name }}:{{ at(at(custom.types, field.type_id), "fbs") }};
+{% endif %}{% endif %}{% endfor %}}
+
+{% endfor %}

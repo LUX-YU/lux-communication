@@ -2,8 +2,14 @@ name: deb
 
 # Builds the lux-communication .deb natively for amd64 and arm64. Its upstream LUX
 # deps (lux-cmake-toolset, lux-cxx) and the non-distro header-only deps
-# (concurrentqueue, stduuid) are pulled from the LUX apt repo — so lux-apt's publish
+# (concurrentqueue) are pulled from the LUX apt repo — so lux-apt's publish
 # workflow must have run at least once (with lux-cxx released) before this succeeds.
+#
+# What is derived from the message structs is generated while building, by
+# lux-cxx's reflection generator (in the lux-cxx package, which is built with
+# reflection): it parses the headers with libclang — hence libclang-dev, which
+# lux-cxx's generator component looks for, and clang, which says where
+# libclang's builtin headers are.
 on:
   push:
     branches: [ main, master ]
@@ -40,7 +46,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           cmake ninja-build g++ dpkg-dev git
           libeigen3-dev libjpeg-dev libprotobuf-dev libprotoc-dev protobuf-compiler
-          lux-cmake-toolset lux-cxx concurrentqueue stduuid
+          libclang-dev clang
+          lux-cmake-toolset lux-cxx concurrentqueue
 
       - name: Derive version from tag
         id: ver
@@ -54,7 +61,9 @@ jobs:
           cmake -S lux-communication -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_INSTALL_PREFIX=/usr
+          -DENABLE_MESSAGE_TEST=OFF
           -DENABLE_BUILTIN_MSGS_TEST=OFF
+          -DENABLE_CODEC_TEST=OFF
           -DENABLE_NODE_TEST=OFF
           ${{ steps.ver.outputs.extra }}
 

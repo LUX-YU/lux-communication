@@ -1,14 +1,16 @@
 #include "lux/communication/transport/IoReactor.hpp"
 
-#include <atomic>
-#include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <variant>
 #include <vector>
-#include <chrono>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -17,150 +19,176 @@
 namespace lux::communication::transport
 {
     // =========================================================================
-    // Windows IoReactor – IOCP + WSAPoll hybrid
+    // Windows: one I/O completion port, which is all pollOnce() waits on.
     //
-    // * Connected TCP sockets  → zero-byte overlapped WSARecv through IOCP
-    // * UDP (SOCK_DGRAM)       → zero-byte overlapped WSARecvFrom + MSG_PEEK
-    // * Listening TCP sockets  → WSAPoll fallback  (IOCP cannot recv on them)
-    //
-    // Wakeup: PostQueuedCompletionStatus (for IOCP path)
-    //         + UDP loopback pair        (for WSAPoll path)
+    // * Data sockets (TCP, UDP) → a zero-byte overlapped read (a peek for
+    //   UDP) completes on the port when there is something to read.
+    // * Listening sockets      → WSAEventSelect(FD_ACCEPT) sets an event,
+    //   and a wait registered with the thread pool for that event posts a
+    //   packet to the port.  (A port cannot read on a listener.)
+    // * Sources (the IO thread's wake channel) → the same registered wait.
+    // * wakeup()               → a packet posted to the port.
     // =========================================================================
+
+    namespace
+    {
+        constexpr ULONG_PTR kSocketKey = 0; ///< what data sockets are associated with
+        constexpr ULONG_PTR kWakeupKey = 1;
+        constexpr ULONG_PTR kWaitKey = 2; ///< a registered wait fired; the packet's byte count is its id
+
+        /// Runs on a thread-pool wait thread each time its event is set
+        /// (auto-reset: the wait takes the setting).
+        struct RegisteredWait
+        {
+            HANDLE iocp = nullptr;
+            DWORD id = 0;
+            HANDLE wait = nullptr;
+
+            static VOID CALLBACK fired(PVOID self, BOOLEAN /*timed_out*/)
+            {
+                auto *w = static_cast<RegisteredWait *>(self);
+                PostQueuedCompletionStatus(w->iocp, w->id, kWaitKey, nullptr);
+            }
+        };
+    }
 
     struct IoReactor::Impl
     {
-
-        // OVERLAPPED subclass with per-operation metadata.
         struct OverlappedEx
         {
             OVERLAPPED ov{};
             platform::socket_t fd;
-            uint8_t event_type; // Readable or Writable
         };
 
         struct FdContext
         {
             platform::socket_t fd;
-            uint8_t events;
             EventCallback callback;
             OverlappedEx read_ov;
-            OverlappedEx write_ov;
             bool read_pending = false;
-            bool write_pending = false;
             bool closing = false;
-            bool is_dgram = false;   // SOCK_DGRAM
-            bool needs_poll = false; // WSAPoll fallback
+            bool is_dgram = false;
+            // A listener: the event FD_ACCEPT sets, and the wait for it.
+            HANDLE accept_event = nullptr;
+            DWORD wait_id = 0;
 
-            FdContext(platform::socket_t f, uint8_t ev, EventCallback cb)
-                : fd(f), events(ev), callback(std::move(cb))
-            {
-                read_ov.fd = f;
-                read_ov.event_type = IoReactor::Readable;
-                write_ov.fd = f;
-                write_ov.event_type = IoReactor::Writable;
-            }
+            FdContext(platform::socket_t f, EventCallback cb) : fd(f), callback(std::move(cb)) { read_ov.fd = f; }
         };
 
-        static constexpr ULONG_PTR kWakeupKey = ~ULONG_PTR{0};
+        /// What a registered wait stands for: a listener, or a source.
+        using WaitTarget = std::variant<platform::socket_t, SourceCallback>;
+        struct WaitEntry
+        {
+            std::unique_ptr<RegisteredWait> wait;
+            WaitTarget target;
+        };
 
-        HANDLE iocp_{nullptr};
-        std::unordered_map<platform::socket_t,
-                           std::unique_ptr<FdContext>>
-            fds_;
-        // Contexts with pending IOCP ops after removeFd – kept alive until
-        // their completions arrive so the OVERLAPPED stays valid.
+        HANDLE iocp_ = nullptr;
+        mutable std::mutex mutex_;
+        std::unordered_map<platform::socket_t, std::unique_ptr<FdContext>> fds_;
+        /// Contexts whose zero-byte read is still pending after removeFd():
+        /// kept until it completes, so that its OVERLAPPED stays valid.
         std::vector<std::unique_ptr<FdContext>> graveyard_;
-        std::mutex mutex_;
-        std::atomic<bool> running_{false};
-
-        // UDP loopback pair for waking up WSAPoll.
-        SOCKET wakeup_send_ = INVALID_SOCKET;
-        SOCKET wakeup_recv_ = INVALID_SOCKET;
-
-        // ── lifecycle ──────────────────────────────────────────────────────
+        std::unordered_map<DWORD, WaitEntry> waits_;
+        std::unordered_map<Source, DWORD> sources_;
+        DWORD next_wait_id_ = 1;
 
         Impl()
         {
+            platform::netInit();
             iocp_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
-            initWakeup();
         }
 
         ~Impl()
         {
+            std::vector<std::unique_ptr<RegisteredWait>> waits;
+            {
+                std::lock_guard lock(mutex_);
+                for (auto &[id, entry] : waits_)
+                    waits.push_back(std::move(entry.wait));
+                waits_.clear();
+            }
+            for (auto &w : waits)
+                UnregisterWaitEx(w->wait, INVALID_HANDLE_VALUE); // returns once its callback is not running
+
             {
                 std::lock_guard lock(mutex_);
                 for (auto &[fd, ctx] : fds_)
-                    if (!ctx->needs_poll)
-                        CancelIoEx(reinterpret_cast<HANDLE>(ctx->fd), nullptr);
+                {
+                    if (ctx->accept_event)
+                    {
+                        WSAEventSelect(static_cast<SOCKET>(fd), nullptr, 0);
+                        CloseHandle(ctx->accept_event);
+                    }
+                    else
+                    {
+                        CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
+                    }
+                }
                 fds_.clear();
                 graveyard_.clear();
             }
             if (iocp_)
-            {
                 CloseHandle(iocp_);
-                iocp_ = nullptr;
-            }
-            if (wakeup_send_ != INVALID_SOCKET)
-                ::closesocket(wakeup_send_);
-            if (wakeup_recv_ != INVALID_SOCKET)
-                ::closesocket(wakeup_recv_);
         }
 
-        void initWakeup()
+        // ── registered waits ───────────────────────────────────────────────
+
+        /// With mutex_ held.  0 when the wait cannot be registered.
+        DWORD registerWait(HANDLE event, WaitTarget target)
         {
-            wakeup_recv_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-            wakeup_send_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-            if (wakeup_recv_ == INVALID_SOCKET || wakeup_send_ == INVALID_SOCKET)
-                return;
-
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            addr.sin_port = 0;
-            ::bind(wakeup_recv_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-
-            int len = sizeof(addr);
-            ::getsockname(wakeup_recv_, reinterpret_cast<sockaddr *>(&addr), &len);
-            ::connect(wakeup_send_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-
-            u_long mode = 1;
-            ::ioctlsocket(wakeup_recv_, FIONBIO, &mode);
+            auto w = std::make_unique<RegisteredWait>();
+            w->iocp = iocp_;
+            w->id = next_wait_id_++;
+            // The callback only posts a packet: it may run in the wait
+            // thread itself, without a hop to a worker.
+            if (!RegisterWaitForSingleObject(&w->wait, event, &RegisteredWait::fired, w.get(), INFINITE,
+                                             WT_EXECUTEINWAITTHREAD))
+                return 0;
+            const DWORD id = w->id;
+            waits_.emplace(id, WaitEntry{std::move(w), std::move(target)});
+            return id;
         }
 
-        void drainWakeup()
+        /// Takes the wait out of the table (with mutex_ held); the caller
+        /// unregisters it with the lock released.  A packet it posted
+        /// already finds no entry, and is ignored.
+        std::unique_ptr<RegisteredWait> takeWait(DWORD id)
         {
-            char buf[64];
-            while (::recv(wakeup_recv_, buf, sizeof(buf), 0) > 0)
-            {
-            }
+            auto it = waits_.find(id);
+            if (it == waits_.end())
+                return nullptr;
+            auto w = std::move(it->second.wait);
+            waits_.erase(it);
+            return w;
         }
 
-        // ── zero-byte overlapped helpers ───────────────────────────────────
+        static void unregister(std::unique_ptr<RegisteredWait> w)
+        {
+            if (w)
+                UnregisterWaitEx(w->wait, INVALID_HANDLE_VALUE);
+        }
+
+        // ── sockets ────────────────────────────────────────────────────────
 
         bool postZeroRead(FdContext *ctx)
         {
-            if (ctx->read_pending || ctx->closing || ctx->needs_poll)
+            if (ctx->read_pending || ctx->closing || ctx->accept_event)
                 return false;
             ZeroMemory(&ctx->read_ov.ov, sizeof(OVERLAPPED));
             WSABUF buf{0, nullptr};
             DWORD bytes = 0, flags = 0;
             int r;
-
             if (ctx->is_dgram)
             {
                 flags = MSG_PEEK;
-                r = WSARecvFrom(static_cast<SOCKET>(ctx->fd),
-                                &buf, 1, &bytes, &flags,
-                                nullptr, nullptr,
+                r = WSARecvFrom(static_cast<SOCKET>(ctx->fd), &buf, 1, &bytes, &flags, nullptr, nullptr,
                                 &ctx->read_ov.ov, nullptr);
             }
             else
             {
-                r = WSARecv(static_cast<SOCKET>(ctx->fd),
-                            &buf, 1, &bytes, &flags,
-                            &ctx->read_ov.ov, nullptr);
+                r = WSARecv(static_cast<SOCKET>(ctx->fd), &buf, 1, &bytes, &flags, &ctx->read_ov.ov, nullptr);
             }
-
             if (r == 0 || (r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING))
             {
                 ctx->read_pending = true;
@@ -169,401 +197,238 @@ namespace lux::communication::transport
             return false;
         }
 
-        bool postZeroWrite(FdContext *ctx)
-        {
-            if (ctx->write_pending || ctx->closing || ctx->needs_poll)
-                return false;
-            ZeroMemory(&ctx->write_ov.ov, sizeof(OVERLAPPED));
-            WSABUF buf{0, nullptr};
-            DWORD bytes = 0;
-            int r = WSASend(static_cast<SOCKET>(ctx->fd),
-                            &buf, 1, &bytes, 0,
-                            &ctx->write_ov.ov, nullptr);
-            if (r == 0 || (r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING))
-            {
-                ctx->write_pending = true;
-                return true;
-            }
-            return false;
-        }
-
-        // ── public API ─────────────────────────────────────────────────────
-
-        bool addFd(platform::socket_t fd, uint8_t events, EventCallback cb)
+        bool addFd(platform::socket_t fd, EventCallback cb)
         {
             std::lock_guard lock(mutex_);
             if (fds_.count(fd))
                 return false;
 
-            auto ctx = std::make_unique<FdContext>(fd, events, std::move(cb));
+            auto ctx = std::make_unique<FdContext>(fd, std::move(cb));
 
-            // Detect socket kind.
             int socktype = 0;
             int optlen = sizeof(socktype);
-            getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_TYPE,
-                       reinterpret_cast<char *>(&socktype), &optlen);
-
+            getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_TYPE, reinterpret_cast<char *>(&socktype), &optlen);
             ctx->is_dgram = (socktype == SOCK_DGRAM);
 
+            BOOL listening = FALSE;
             if (!ctx->is_dgram)
             {
-                BOOL acceptconn = FALSE;
-                int alen = sizeof(acceptconn);
-                getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_ACCEPTCONN,
-                           reinterpret_cast<char *>(&acceptconn), &alen);
-                if (acceptconn)
-                    ctx->needs_poll = true; // listener → WSAPoll only
+                int alen = sizeof(listening);
+                getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char *>(&listening),
+                           &alen);
             }
 
-            // Associate with IOCP (skip for poll-only fds).
-            if (!ctx->needs_poll)
+            if (listening)
             {
-                if (!CreateIoCompletionPort(reinterpret_cast<HANDLE>(fd), iocp_,
-                                            static_cast<ULONG_PTR>(0), 0))
-                    ctx->needs_poll = true; // fallback
+                ctx->accept_event = CreateEventW(nullptr, /*bManualReset=*/FALSE, /*bInitialState=*/FALSE, nullptr);
+                if (!ctx->accept_event)
+                    return false;
+                if (WSAEventSelect(static_cast<SOCKET>(fd), ctx->accept_event, FD_ACCEPT) != 0 ||
+                    (ctx->wait_id = registerWait(ctx->accept_event, WaitTarget{fd})) == 0)
+                {
+                    WSAEventSelect(static_cast<SOCKET>(fd), nullptr, 0);
+                    CloseHandle(ctx->accept_event);
+                    return false;
+                }
+                fds_[fd] = std::move(ctx);
+                return true;
             }
 
+            if (!CreateIoCompletionPort(reinterpret_cast<HANDLE>(fd), iocp_, kSocketKey, 0))
+                return false;
             auto *raw = ctx.get();
             fds_[fd] = std::move(ctx);
-
-            if (!raw->needs_poll)
-            {
-                if (events & Readable)
-                    postZeroRead(raw);
-                if (events & Writable)
-                    postZeroWrite(raw);
-            }
-            return true;
-        }
-
-        bool modifyFd(platform::socket_t fd, uint8_t events)
-        {
-            std::lock_guard lock(mutex_);
-            auto it = fds_.find(fd);
-            if (it == fds_.end())
-                return false;
-            auto *ctx = it->second.get();
-            uint8_t old = ctx->events;
-            ctx->events = events;
-
-            if (!ctx->needs_poll)
-            {
-                if ((events & Readable) && !(old & Readable))
-                    postZeroRead(ctx);
-                if ((events & Writable) && !(old & Writable))
-                    postZeroWrite(ctx);
-            }
+            postZeroRead(raw);
             return true;
         }
 
         bool removeFd(platform::socket_t fd)
         {
-            std::lock_guard lock(mutex_);
-            auto it = fds_.find(fd);
-            if (it == fds_.end())
-                return false;
+            std::unique_ptr<RegisteredWait> wait;
+            HANDLE accept_event = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                auto it = fds_.find(fd);
+                if (it == fds_.end())
+                    return false;
 
-            auto *ctx = it->second.get();
-            ctx->closing = true;
-
-            if (!ctx->needs_poll)
-                CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
-
-            if (ctx->read_pending || ctx->write_pending)
-                graveyard_.push_back(std::move(it->second));
-
-            fds_.erase(it);
+                auto *ctx = it->second.get();
+                ctx->closing = true;
+                if (ctx->accept_event)
+                {
+                    wait = takeWait(ctx->wait_id);
+                    accept_event = ctx->accept_event;
+                }
+                else
+                {
+                    CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
+                    if (ctx->read_pending)
+                        graveyard_.push_back(std::move(it->second));
+                }
+                fds_.erase(it);
+            }
+            if (accept_event)
+            {
+                unregister(std::move(wait));
+                WSAEventSelect(static_cast<SOCKET>(fd), nullptr, 0);
+                CloseHandle(accept_event);
+            }
             return true;
         }
 
-        // ── dispatch helpers ───────────────────────────────────────────────
+        // ── sources ────────────────────────────────────────────────────────
 
-        // Dispatch IOCP completions (call under NO lock – acquires internally).
-        int dispatchIOCP(OVERLAPPED_ENTRY *entries, ULONG count)
+        bool addSource(Source source, SourceCallback cb)
         {
-            int dispatched = 0;
-            for (ULONG i = 0; i < count; ++i)
-            {
-                if (entries[i].lpCompletionKey == kWakeupKey)
-                    continue;
-                if (!entries[i].lpOverlapped)
-                    continue;
-
-                auto *ovex = reinterpret_cast<OverlappedEx *>(entries[i].lpOverlapped);
-                platform::socket_t fd = ovex->fd;
-                uint8_t evt = ovex->event_type;
-
-                EventCallback cb_copy;
-                bool should_dispatch = false;
-                bool rearm_read = false;
-                bool rearm_write = false;
-
-                {
-                    std::lock_guard lock(mutex_);
-
-                    // Check main map first, then graveyard.
-                    auto it = fds_.find(fd);
-                    if (it != fds_.end())
-                    {
-                        auto *ctx = it->second.get();
-
-                        if (evt == Readable)
-                            ctx->read_pending = false;
-                        if (evt == Writable)
-                            ctx->write_pending = false;
-
-                        if (ctx->closing)
-                            continue;
-
-                        bool is_error = (ovex->ov.Internal != 0);
-                        if (is_error)
-                        {
-                            cb_copy = ctx->callback;
-                            should_dispatch = true;
-                            evt = Error;
-                        }
-                        else if (ctx->events & evt)
-                        {
-                            cb_copy = ctx->callback;
-                            should_dispatch = true;
-                            rearm_read = (evt == Readable);
-                            rearm_write = (evt == Writable);
-                        }
-                    }
-                    else
-                    {
-                        // Completion for a graveyard entry → clean up.
-                        for (auto git = graveyard_.begin(); git != graveyard_.end(); ++git)
-                        {
-                            auto *gctx = git->get();
-                            if (gctx->fd != fd)
-                                continue;
-                            if (evt == Readable)
-                                gctx->read_pending = false;
-                            if (evt == Writable)
-                                gctx->write_pending = false;
-                            if (!gctx->read_pending && !gctx->write_pending)
-                                graveyard_.erase(git);
-                            break;
-                        }
-                        continue;
-                    }
-                }
-
-                if (should_dispatch && cb_copy)
-                {
-                    cb_copy(fd, evt);
-                    ++dispatched;
-                }
-
-                if (rearm_read || rearm_write)
-                {
-                    std::lock_guard lock(mutex_);
-                    auto it = fds_.find(fd);
-                    if (it != fds_.end() && !it->second->closing)
-                    {
-                        if (rearm_read)
-                            postZeroRead(it->second.get());
-                        if (rearm_write)
-                            postZeroWrite(it->second.get());
-                    }
-                }
-            }
-            return dispatched;
+            std::lock_guard lock(mutex_);
+            if (!source || sources_.count(source))
+                return false;
+            const DWORD id = registerWait(static_cast<HANDLE>(source), WaitTarget{std::move(cb)});
+            if (id == 0)
+                return false;
+            sources_[source] = id;
+            return true;
         }
 
-        // Dispatch ready poll-fds via WSAPoll (call under NO lock).
-        int dispatchPollFds(int timeout_ms)
+        bool removeSource(Source source)
         {
-            std::vector<WSAPOLLFD> pollfds;
-            std::vector<platform::socket_t> poll_keys;
-
+            std::unique_ptr<RegisteredWait> wait;
             {
                 std::lock_guard lock(mutex_);
-                for (auto &[fd, ctx] : fds_)
-                {
-                    if (!ctx->needs_poll || ctx->closing)
-                        continue;
-                    WSAPOLLFD pfd{};
-                    pfd.fd = static_cast<SOCKET>(fd);
-                    if (ctx->events & Readable)
-                        pfd.events |= POLLIN;
-                    if (ctx->events & Writable)
-                        pfd.events |= POLLOUT;
-                    pollfds.push_back(pfd);
-                    poll_keys.push_back(fd);
-                }
+                auto it = sources_.find(source);
+                if (it == sources_.end())
+                    return false;
+                wait = takeWait(it->second);
+                sources_.erase(it);
             }
-
-            if (pollfds.empty())
-                return 0;
-
-            // Include wakeup socket so we can break out of WSAPoll.
-            WSAPOLLFD wpfd{};
-            wpfd.fd = wakeup_recv_;
-            wpfd.events = POLLIN;
-            pollfds.push_back(wpfd);
-
-            int r = WSAPoll(pollfds.data(), static_cast<ULONG>(pollfds.size()), timeout_ms);
-            if (r <= 0)
-                return 0;
-
-            // Drain wakeup if fired.
-            if (pollfds.back().revents & POLLIN)
-                drainWakeup();
-
-            int dispatched = 0;
-            for (size_t i = 0; i < poll_keys.size(); ++i)
-            {
-                if (pollfds[i].revents == 0)
-                    continue;
-                uint8_t fired = 0;
-                if (pollfds[i].revents & POLLIN)
-                    fired |= Readable;
-                if (pollfds[i].revents & POLLOUT)
-                    fired |= Writable;
-                if (pollfds[i].revents & (POLLERR | POLLHUP))
-                    fired |= Error;
-                if (!fired)
-                    continue;
-
-                EventCallback cb_copy;
-                {
-                    std::lock_guard lock(mutex_);
-                    auto it = fds_.find(poll_keys[i]);
-                    if (it == fds_.end() || it->second->closing)
-                        continue;
-                    cb_copy = it->second->callback;
-                }
-                if (cb_copy)
-                {
-                    cb_copy(poll_keys[i], fired);
-                    ++dispatched;
-                }
-            }
-            return dispatched;
+            unregister(std::move(wait));
+            return true;
         }
 
-        bool hasPollFds() const
+        // ── dispatch ───────────────────────────────────────────────────────
+
+        /// A zero-byte read completed (or failed).
+        bool dispatchRead(const OVERLAPPED_ENTRY &entry)
         {
-            for (auto &[_, ctx] : fds_)
-                if (ctx->needs_poll && !ctx->closing)
-                    return true;
-            return false;
+            auto *ovex = reinterpret_cast<OverlappedEx *>(entry.lpOverlapped);
+            const platform::socket_t fd = ovex->fd;
+
+            EventCallback cb;
+            uint8_t fired = Readable;
+            {
+                std::lock_guard lock(mutex_);
+                auto it = fds_.find(fd);
+                if (it == fds_.end() || &it->second->read_ov != ovex)
+                {
+                    // Left over from a removed socket: its context can go now.
+                    std::erase_if(graveyard_, [ovex](const std::unique_ptr<FdContext> &g) { return &g->read_ov == ovex; });
+                    return false;
+                }
+                auto *ctx = it->second.get();
+                ctx->read_pending = false;
+                if (ctx->closing)
+                    return false;
+
+                // The zero-byte peek on a datagram socket completes with a
+                // truncation status when a datagram is there — the readiness
+                // asked about, not a failure.  A real error shows in the
+                // read the callback goes on to make.
+                if (ovex->ov.Internal != 0 && !ctx->is_dgram)
+                    fired = Error;
+                cb = ctx->callback;
+            }
+
+            cb(fd, fired);
+
+            if (fired == Readable)
+            {
+                std::lock_guard lock(mutex_);
+                auto it = fds_.find(fd);
+                if (it != fds_.end() && !it->second->closing)
+                    postZeroRead(it->second.get());
+            }
+            return true;
         }
 
-        // ── pollOnce ───────────────────────────────────────────────────────
+        /// A registered wait fired: a listener has connections, or a source
+        /// was set.
+        bool dispatchWait(DWORD id)
+        {
+            EventCallback socket_cb;
+            SourceCallback source_cb;
+            platform::socket_t fd{};
+            {
+                std::lock_guard lock(mutex_);
+                auto it = waits_.find(id);
+                if (it == waits_.end())
+                    return false; // removed meanwhile
+                if (const auto *listener = std::get_if<platform::socket_t>(&it->second.target))
+                {
+                    fd = *listener;
+                    auto f = fds_.find(fd);
+                    if (f == fds_.end() || f->second->closing)
+                        return false;
+                    socket_cb = f->second->callback;
+                }
+                else
+                {
+                    source_cb = std::get<SourceCallback>(it->second.target);
+                }
+            }
+            if (socket_cb)
+                socket_cb(fd, Readable);
+            else if (source_cb)
+                source_cb();
+            return true;
+        }
 
         int pollOnce(std::chrono::milliseconds timeout)
         {
-            bool poll_path;
-            {
-                std::lock_guard lock(mutex_);
-                poll_path = hasPollFds();
-            }
+            constexpr ULONG kMax = 64;
+            OVERLAPPED_ENTRY entries[kMax];
+            ULONG count = 0;
+            if (!GetQueuedCompletionStatusEx(iocp_, entries, kMax, &count, static_cast<DWORD>(timeout.count()), FALSE))
+                return 0; // timed out
 
             int dispatched = 0;
-
-            if (poll_path)
+            for (ULONG i = 0; i < count; ++i)
             {
-                // Hybrid: IOCP check (0 ms) + WSAPoll with timeout.
-                constexpr ULONG kMax = 64;
-                OVERLAPPED_ENTRY entries[kMax];
-                ULONG count = 0;
-                if (GetQueuedCompletionStatusEx(iocp_, entries, kMax, &count, 0, FALSE))
-                    dispatched += dispatchIOCP(entries, count);
-
-                if (dispatched == 0)
-                    dispatched += dispatchPollFds(static_cast<int>(timeout.count()));
+                switch (entries[i].lpCompletionKey)
+                {
+                case kWakeupKey:
+                    break;
+                case kWaitKey:
+                    dispatched += dispatchWait(entries[i].dwNumberOfBytesTransferred) ? 1 : 0;
+                    break;
+                default:
+                    if (entries[i].lpOverlapped)
+                        dispatched += dispatchRead(entries[i]) ? 1 : 0;
+                    break;
+                }
             }
-            else
-            {
-                // Pure IOCP path.
-                constexpr ULONG kMax = 64;
-                OVERLAPPED_ENTRY entries[kMax];
-                ULONG count = 0;
-                DWORD ms = static_cast<DWORD>(timeout.count());
-                if (GetQueuedCompletionStatusEx(iocp_, entries, kMax, &count, ms, FALSE))
-                    dispatched += dispatchIOCP(entries, count);
-            }
-
             return dispatched;
-        }
-
-        // ── run / stop / wakeup ────────────────────────────────────────────
-
-        void run()
-        {
-            running_.store(true, std::memory_order_release);
-            while (running_.load(std::memory_order_acquire))
-            {
-                pollOnce(std::chrono::milliseconds{100});
-            }
-        }
-
-        void stop()
-        {
-            running_.store(false, std::memory_order_release);
-            doWakeup();
         }
 
         void doWakeup()
         {
             PostQueuedCompletionStatus(iocp_, 0, kWakeupKey, nullptr);
-            // Also poke the WSAPoll wakeup socket.
-            char c = 'W';
-            ::send(wakeup_send_, &c, 1, 0);
         }
     };
 
-    // -- IoReactor forwarding ------------------------------------------------
+    // ── IoReactor forwarding ────────────────────────────────────────────────────
 
     IoReactor::IoReactor() : impl_(std::make_unique<Impl>()) {}
-    IoReactor::~IoReactor() { stop(); }
+    IoReactor::~IoReactor() = default;
 
-    bool IoReactor::addFd(platform::socket_t fd, uint8_t events, EventCallback cb)
-    {
-        return impl_->addFd(fd, events, std::move(cb));
-    }
-
-    bool IoReactor::modifyFd(platform::socket_t fd, uint8_t events)
-    {
-        return impl_->modifyFd(fd, events);
-    }
-
-    bool IoReactor::removeFd(platform::socket_t fd)
-    {
-        return impl_->removeFd(fd);
-    }
-
-    int IoReactor::pollOnce(std::chrono::milliseconds timeout)
-    {
-        return impl_->pollOnce(timeout);
-    }
-
-    void IoReactor::run() { impl_->run(); }
-
-    void IoReactor::stop()
-    {
-        if (impl_)
-            impl_->stop();
-    }
-
-    void IoReactor::wakeup()
-    {
-        if (impl_)
-            impl_->doWakeup();
-    }
-
-    bool IoReactor::isRunning() const
-    {
-        return impl_ && impl_->running_.load(std::memory_order_acquire);
-    }
+    bool IoReactor::addFd(platform::socket_t fd, EventCallback cb) { return impl_->addFd(fd, std::move(cb)); }
+    bool IoReactor::removeFd(platform::socket_t fd) { return impl_->removeFd(fd); }
+    bool IoReactor::addSource(Source source, SourceCallback cb) { return impl_->addSource(source, std::move(cb)); }
+    bool IoReactor::removeSource(Source source) { return impl_->removeSource(source); }
+    int IoReactor::pollOnce(std::chrono::milliseconds timeout) { return impl_->pollOnce(timeout); }
+    void IoReactor::wakeup() { impl_->doWakeup(); }
 
     size_t IoReactor::fdCount() const
     {
-        if (!impl_)
-            return 0;
         std::lock_guard lock(impl_->mutex_);
         return impl_->fds_.size();
     }

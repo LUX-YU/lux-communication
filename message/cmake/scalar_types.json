@@ -1,0 +1,11 @@
+{
+    "scalars": {
+        "std::basic_string<char>": "string"
+    },
+    "signed": {
+        "signed char": true, "short": true, "int": true, "long": true, "long long": true
+    },
+    "unsigned": {
+        "unsigned char": true, "unsigned short": true, "unsigned int": true, "unsigned long": true, "unsigned long long": true
+    }
+}

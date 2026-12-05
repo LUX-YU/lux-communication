@@ -1,0 +1,45 @@
+{# Declares the struct <-> flatbuffers conversions of one message header.
+
+    Of `custom`, this uses:
+      files[...]   { header, fbs_header: what flatc generates from this header's .fbs file,
+                     fb_conv_header: this file's own path }
+      types        C++ type id -> { fbs: full flatbuffers type name,
+                                    header: where the conversion of that type is declared, when
+                                            it is not in codec/flatbuffers/converter.hpp itself
+                                            (flatbuffers/builtin.hpp for the built-in base types) }
+      export_macro / export_header   what the conversions are exported with ("" for none)
+
+    A header is included once, however many fields need it: `seen` collects
+    the ones already written, between bars. #}{% set file = at(custom.files, logical_path) %}// Generated from {{ file.header }} when the project was built
+// (lux_target_add_flatbuffers_messages).  Do not edit: change the struct.
+#pragma once
+#include <flatbuffers/flatbuffers.h>
+
+#include <lux/communication/codec/flatbuffers/converter.hpp>
+{% if custom.export_header != "" %}#include <{{ custom.export_header }}>
+{% endif %}
+#include "{{ file.header }}"
+#include "{{ file.fbs_header }}"
+{% set seen = "|" %}{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% set needs = "" %}{% if t.__kind == "BuiltinType" %}{% else if existsIn(custom.scalars, field.type_id) %}{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}{% if existsIn(at(custom.types, type_argument_type_id(field.type_id, 0)), "header") %}{% set needs = at(at(custom.types, type_argument_type_id(field.type_id, 0)), "header") %}{% endif %}{% else %}{% if existsIn(at(custom.types, field.type_id), "header") %}{% set needs = at(at(custom.types, field.type_id), "header") %}{% endif %}{% endif %}{% if needs != "" and needs != file.fb_conv_header and replace(seen, "|" + needs + "|", "|") == seen %}#include "{{ needs }}"
+{% set seen = seen + needs + "|" %}{% endif %}{% endif %}{% endfor %}{% endfor %}
+namespace lux::communication::codec::flatbuffers
+{
+{% for decl_index in marked_enum_decls %}{% set decl = decl_from_index(decl_index) %}    template <>
+    struct Converter<::{{ decl.fq_name }}>
+    {
+        using Stored = ::{{ replace(at(at(custom.types, decl.fq_name), "fbs"), ".", "::") }};
+
+        static Stored pack(::flatbuffers::FlatBufferBuilder&, ::{{ decl.fq_name }} in) noexcept
+        {
+            return static_cast<Stored>(in);
+        }
+        static void unpack(Stored in, ::{{ decl.fq_name }}& out) noexcept
+        {
+            out = static_cast<::{{ decl.fq_name }}>(in);
+        }
+    };
+
+{% endfor %}} // namespace lux::communication::codec::flatbuffers
+
+{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}LUX_FLATBUFFERS_CONVERTER_EXPORTED({{ custom.export_macro }}, ::{{ decl.fq_name }}, ::{{ replace(at(at(custom.types, decl.fq_name), "fbs"), ".", "::") }});
+{% endfor %}

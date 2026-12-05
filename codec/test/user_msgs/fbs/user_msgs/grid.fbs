@@ -1,0 +1,9 @@
+// Written by hand: GridS is no message struct (see user_msgs/grid.hpp).
+namespace user_msgs.fbs;
+
+table Grid {
+    rows:uint32;
+    cols:uint32;
+    // rows x cols values, row by row
+    cells:[float];
+}

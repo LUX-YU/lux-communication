@@ -1,36 +1,48 @@
 #pragma once
 
-#include <queue>
-#include <vector>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+
 #include <lux/communication/ExecutorBase.hpp>
-#include <lux/communication/TimeExecEntry.hpp>
 
 namespace lux::communication
 {
-	class LUX_COMMUNICATION_PUBLIC TimeOrderedExecutor : public ExecutorBase
-	{
-	public:
-		explicit TimeOrderedExecutor(std::chrono::nanoseconds time_offset = std::chrono::nanoseconds{0});
-		~TimeOrderedExecutor() override;
+    /// Runs callbacks in the order of their messages' times, each once the
+    /// clock has passed its time by @p time_offset: the rule of ROS's
+    /// message_filters::TimeSequencer (a message goes when
+    /// `time + delay <= now`), for all the executor's subscribers together.
+    ///
+    /// - A message's time is its own (TimedMessage: the built-in stamped
+    ///   messages, or a type with lux_message_time()) or, without one, the
+    ///   clock's when the executor takes it from its subscriber.
+    /// - The clock is the system clock unless one is given.  Stamp messages
+    ///   with the same clock: one whose time is more than a day off it is
+    ///   reported (DiagnosticCode::ClockMismatch) — it would go at once or
+    ///   never.  To play a recording back, give the player's clock; when it
+    ///   goes back (played again from the start) ordering starts afresh,
+    ///   where TimeSequencer would drop everything until the old time.
+    /// - A message older than one already delivered is dropped, as
+    ///   TimeSequencer does — it came later than the offset allows — and
+    ///   counted (lateMessageCount(); reported once, LateMessageDropped).
+    /// - Held messages go when their time comes: no later message is
+    ///   needed to move them on.
+    class LUX_COMMUNICATION_PUBLIC TimeOrderedExecutor final : public ExecutorBase
+    {
+    public:
+        /// Now on the clock the messages' times are on.
+        using Clock = std::function<std::chrono::nanoseconds()>;
 
-		void spinSome() override;
-		void spin() override;
-		void stop() override;
+        explicit TimeOrderedExecutor(std::chrono::nanoseconds time_offset = std::chrono::nanoseconds{0},
+                                     Clock clock = {});
+        ~TimeOrderedExecutor() override;
 
-		void setTimeOffset(std::chrono::nanoseconds offset);
-		std::chrono::nanoseconds getTimeOffset() const;
+        /// From any thread, while it runs too; held messages go by the new
+        /// offset from then on.  A negative one counts as 0.
+        void setTimeOffset(std::chrono::nanoseconds offset);
+        std::chrono::nanoseconds timeOffset() const;
 
-	protected:
-		bool checkRunnable() override;
-		void handleSubscriber(SubscriberBase *sub) override;
-
-	private:
-		void processReadyEntries();
-
-	private:
-		std::priority_queue<TimeExecEntry> 	buffer_;
-		std::vector<TimeExecEntry>			drain_buffer_;
-		std::chrono::nanoseconds 			time_offset_;
-		uint64_t 							max_timestamp_seen_{0};
-	};
+        /// Messages dropped for being older than one already delivered.
+        uint64_t lateMessageCount() const noexcept;
+    };
 } // namespace lux::communication

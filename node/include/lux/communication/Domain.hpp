@@ -1,121 +1,81 @@
 #pragma once
-#include <vector>
+#include <cstddef>
 #include <memory>
-#include <mutex>
-#include <atomic>
 #include <string>
-#include <unordered_map>
-#include <functional>
+
 #include <lux/cxx/compile_time/type_info.hpp>
-#include <lux/cxx/container/SparseSet.hpp>
 #include <lux/communication/visibility.h>
 
 namespace lux::communication
 {
     class TopicBase;
+    namespace detail { struct Access; }
+    using TopicSptr = std::shared_ptr<TopicBase>;
+
+    /// A communication space: endpoints find each other only within one
+    /// domain.  Must outlive the nodes created in it.
     class LUX_COMMUNICATION_PUBLIC Domain
     {
     public:
         explicit Domain(size_t id);
+        ~Domain();
 
-        size_t id() const
-        {
-            return id_;
-        }
+        Domain(const Domain&)            = delete;
+        Domain& operator=(const Domain&) = delete;
 
-        /**
-         * @brief Create or get a Topic of type T with the specified name
-         */
-		template <typename TopicType, typename T, typename... Args>
-        requires std::is_base_of_v<TopicBase, TopicType>
-        std::shared_ptr<TopicType> createOrGetTopic(const std::string &topicName, Args&&... args)
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
+        size_t id() const;
 
-			constexpr auto type_info = lux::cxx::make_basic_type_info<T>();
-            auto key = std::make_pair(topicName, type_info);
-            auto it = topic_index_map_.find(key);
-            if (it != topic_index_map_.end())
-            {
-                // Already exists
-                size_t idx = it->second;
-                auto ptr = std::static_pointer_cast<TopicType>(topics_[idx].lock());
-                return ptr;
-            }
+        /// Stop every node of the domain (Node::stop()) and the executors
+        /// they are in: spin(node), spinWhile(node) and an executor's spin()
+        /// return — as rclcpp's Context::shutdown().  For good: a node
+        /// created in the domain afterwards is stopped from the start (and
+        /// says so: CreatedAfterShutdown), and an executor holding one of its
+        /// nodes does not spin.  Returns once every node is stopped.  From
+        /// any thread, a callback too; not from a signal handler (see
+        /// lux::communication::shutdown()).
+        void shutdown();
 
-            // Create a new Topic
-            auto new_topic = std::make_shared<TopicType>(std::forward<Args>(args)...);
-			new_topic->setDomain(this);
-			new_topic->setTopicName(topicName);
-			new_topic->setTypeInfo(type_info);
-            auto topic_idx = topics_.insert(new_topic);
-            new_topic->setIdInDomain(topic_idx);
-            topic_index_map_[key] = topic_idx;
-            return new_topic;
-        }
+        /// False once shutdown() has been called — this one, or the process's.
+        bool ok() const;
 
-        /**
-         * @brief When the reference count of Topic<T> reaches zero, notify the Domain to remove it
-         */
-        void removeTopic(TopicBase* topicPtr);
+        /// Domain 0, which a node is created in unless told otherwise.  One
+        /// for the process, whichever module asks.
+        static Domain& defaultDomain();
 
-        static inline Domain& default_domain()
-        {
-            static Domain default_domain_instance{ 0 };
-            return default_domain_instance;
-        }
-
-        /**
-         * @brief Allocate a range of consecutive sequence numbers for ordered message delivery.
-         * @param n Number of sequence numbers to allocate
-         * @return The base sequence number (first of the allocated range)
-         */
-        uint64_t allocateSeqRange(size_t n)
-        {
-            if (n == 0) return 0;
-            return global_seq_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-        }
-
-        /// Read the current global sequence number (without advancing it).
-        uint64_t currentSeq() const
-        {
-            return global_seq_.load(std::memory_order_relaxed);
-        }
+        /// The domain's internals: an incomplete type outside the library,
+        /// which reaches them through detail::Access.
+        struct Impl;
 
     private:
-        size_t id_;
+        friend struct detail::Access;
 
-        // Global sequence counter for ordered message delivery
-        std::atomic<uint64_t> global_seq_{ 1 };
+        // For the endpoints created in the domain.
+        template <typename T> friend class Publisher;
+        template <typename T> friend class Subscriber;
 
-        // Store all Topics
-        lux::cxx::AutoSparseSet<std::weak_ptr<TopicBase>> topics_;
-
-        using topic_key_t = std::pair<std::string, lux::cxx::basic_type_info>;
-
-        // Custom hash function
-        struct PairHash
+        /// The topic @p name for message type @p T, created on first use.  It
+        /// lives as long as somebody holds it; asked for again after that, it
+        /// is created anew.
+        template <typename T>
+        TopicSptr createOrGetTopic(const std::string& name)
         {
-            size_t operator()(const topic_key_t &pairKey) const
-            {
-                auto h1 = std::hash<std::string>{}(pairKey.first);
-                auto h2 = pairKey.second.hash();
-                return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
-            }
-        };
+            return createOrGetTopic(name, lux::cxx::make_basic_type_info<T>());
+        }
+        TopicSptr createOrGetTopic(const std::string& name, const lux::cxx::basic_type_info& type);
 
-        // Custom equality comparator
-        struct PairEqual
-        {
-            bool operator()(const topic_key_t &lhs, const topic_key_t &rhs) const
-            {
-                return lhs.first == rhs.first && lhs.second == rhs.second;
-            }
-        };
-
-        // Use custom hash function and comparator
-        std::unordered_map<topic_key_t, size_t, PairHash, PairEqual> topic_index_map_;
-
-        mutable std::mutex mutex_; // Protects the above containers
+        std::unique_ptr<Impl> impl_;
     };
+
+    /// Shut down every domain of the process (Domain::shutdown()), and the
+    /// ones created afterwards — as rclcpp::shutdown().  For good.
+    ///
+    /// Not from a signal handler: it takes locks, and waits for the nodes
+    /// to stop.  The library installs no handler; to end on Ctrl-C, call it
+    /// from a thread of your own that the signal wakes (POSIX: sigwait();
+    /// Windows: the handler of signal() or SetConsoleCtrlHandler() runs on
+    /// a thread of its own already) — see the README.
+    LUX_COMMUNICATION_PUBLIC void shutdown();
+
+    /// False once shutdown() has been called — as rclcpp::ok().
+    LUX_COMMUNICATION_PUBLIC bool ok();
 }

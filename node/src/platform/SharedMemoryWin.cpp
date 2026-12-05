@@ -1,5 +1,4 @@
 #include "lux/communication/platform/SharedMemory.hpp"
-#include <cstring>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -15,7 +14,6 @@ namespace lux::communication::platform
         size_t sz = 0;
         std::string nm;
         bool created = false;
-        bool is_huge = false;
     };
 
     /// Try to enable SeLockMemoryPrivilege (required for SEC_LARGE_PAGES).
@@ -42,17 +40,16 @@ namespace lux::communication::platform
         return ok && err == ERROR_SUCCESS;
     }
 
-    SharedMemorySegment *SharedMemorySegment::open(
+    SharedMemorySegment *SharedMemorySegment::openNamed(
         const std::string &name, size_t size, bool create, HugePageOption huge)
     {
         HANDLE hMap = NULL;
         bool created = false;
-        bool is_huge = false;
 
         if (create)
         {
             // ── Try huge-page path first ──
-            if (huge == HugePageOption::TryHuge || huge == HugePageOption::ForceHuge)
+            if (huge == HugePageOption::TryHuge)
             {
                 if (enableLockMemoryPrivilege())
                 {
@@ -68,12 +65,14 @@ namespace lux::communication::platform
                             sizeHigh, sizeLow, name.c_str());
                         if (hMap)
                         {
+                            // It may be someone else's, of the same name.
+                            const bool is_new = GetLastError() != ERROR_ALREADY_EXISTS;
                             void *mapped = MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, aligned);
                             if (mapped)
                             {
-                                std::memset(mapped, 0, aligned);
+                                // A new mapping backed by the paging file reads as zeros.
                                 auto *seg = new SharedMemorySegment();
-                                seg->impl_ = new Impl{hMap, mapped, aligned, name, true, true};
+                                seg->impl_ = new Impl{hMap, mapped, aligned, name, is_new};
                                 return seg;
                             }
                             CloseHandle(hMap);
@@ -81,8 +80,6 @@ namespace lux::communication::platform
                         }
                     }
                 }
-                if (huge == HugePageOption::ForceHuge)
-                    return nullptr;
                 // Fall through to normal path.
             }
 
@@ -112,13 +109,42 @@ namespace lux::communication::platform
             return nullptr;
         }
 
-        if (created)
+        // A new mapping backed by the paging file reads as zeros, and its
+        // pages are given out as they are first touched.  Writing the zeros
+        // again would only make all of it resident at once — a whole ring or
+        // data pool, tens of megabytes, most of which a small message never
+        // reaches.
+
+        auto *seg = new SharedMemorySegment();
+        seg->impl_ = new Impl{hMap, mapped, size, name, created};
+        return seg;
+    }
+
+    SharedMemorySegment *SharedMemorySegment::openExistingNamed(const std::string &name)
+    {
+        HANDLE hMap = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+        if (!hMap)
+            return nullptr;
+
+        // A view of no stated size extends to the end of the object.
+        void *mapped = MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!mapped)
         {
-            std::memset(mapped, 0, size);
+            CloseHandle(hMap);
+            return nullptr;
+        }
+
+        // How far that is, the view itself says — in whole pages.
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(mapped, &info, sizeof(info)) == 0)
+        {
+            UnmapViewOfFile(mapped);
+            CloseHandle(hMap);
+            return nullptr;
         }
 
         auto *seg = new SharedMemorySegment();
-        seg->impl_ = new Impl{hMap, mapped, size, name, created, false};
+        seg->impl_ = new Impl{hMap, mapped, static_cast<size_t>(info.RegionSize), name, false};
         return seg;
     }
 
@@ -138,19 +164,23 @@ namespace lux::communication::platform
     const void *SharedMemorySegment::data() const { return impl_ ? impl_->mapped : nullptr; }
     size_t SharedMemorySegment::size() const { return impl_ ? impl_->sz : 0; }
 
-    const std::string &SharedMemorySegment::name() const
-    {
-        static const std::string empty;
-        return impl_ ? impl_->nm : empty;
-    }
 
     bool SharedMemorySegment::wasCreated() const { return impl_ && impl_->created; }
-    bool SharedMemorySegment::isHugePage() const { return impl_ && impl_->is_huge; }
 
     void SharedMemorySegment::unlink()
     {
         // Windows file mappings are reference-counted; they disappear
         // automatically when the last handle is closed.  Nothing to do here.
+    }
+
+
+    void SharedMemorySegment::removeNamed(const std::string &) {}
+
+    bool SharedMemorySegment::roomFor(size_t) { return true; } // creating fails by itself here
+
+    std::vector<std::string> listSharedMemory(const std::string &)
+    {
+        return {}; // nothing outlives its users here
     }
 
 } // namespace lux::communication::platform

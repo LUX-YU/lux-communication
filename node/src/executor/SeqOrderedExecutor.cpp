@@ -1,189 +1,140 @@
+#include "lux/communication/executor/SeqOrderedCore.hpp"
 #include "lux/communication/executor/SeqOrderedExecutor.hpp"
 #include "lux/communication/SubscriberBase.hpp"
 
-namespace lux::communication 
+#include <limits>
+
+namespace lux::communication
 {
-    SeqOrderedExecutor::~SeqOrderedExecutor()
+    SeqOrderedCore::SeqOrderedCore()
     {
-        stop();
-    }
-
-    bool SeqOrderedExecutor::checkRunnable()
-    {
-        return buffer_.pending_size() > 0 || ready_queue_.size_approx() > 0;
-    }
-
-    void SeqOrderedExecutor::stop()
-    {
-        if (spinning_.exchange(false))
-        {
-            ready_sem_.release();
-            notifyCondition();
-        }
-    }
-
-    // ── Helpers ──
-
-    size_t SeqOrderedExecutor::collectUniqueReady()
-    {
-        size_t n = 0;
-        SubscriberBase* sub = nullptr;
-        while (n < kMaxReadyBatch && ready_queue_.try_dequeue(sub))
-        {
-            (void)ready_sem_.try_acquire_for(std::chrono::milliseconds(0));
-            if (!sub) continue;
-
-            // Linear-scan dedup (batch is tiny, typically 2-4 subscribers)
-            bool dup = false;
-            for (size_t j = 0; j < n; ++j)
-            {
-                if (ready_batch_[j] == sub) { dup = true; break; }
-            }
-            if (!dup)
-                ready_batch_[n++] = sub;
-        }
-        return n;
-    }
-
-    void SeqOrderedExecutor::drainAndExecute(size_t batch_count)
-    {
-        // Track per-subscriber high-water mark for adaptive throttle.
-        uint64_t sub_max_seq[kMaxReadyBatch] = {};
-
-        bool any_drained = true;
-        while (any_drained)
-        {
-            any_drained = false;
-            const uint64_t next = buffer_.next_seq();
-
-            for (size_t i = 0; i < batch_count; ++i)
-            {
-                // Adaptive: if this subscriber is far ahead, throttle to 1
-                // so the gap-filling subscriber(s) can catch up.
-                size_t count = kMaxDrainPerSubscriber;
-                if (sub_max_seq[i] > next &&
-                    (sub_max_seq[i] - next) >= kMaxWindow)
-                {
-                    count = 1;
-                }
-
-                drain_buffer_.clear();
-                size_t n = ready_batch_[i]->drainExecSome(
-                    drain_buffer_, count);
-                if (n > 0)
-                {
-                    any_drained = true;
-                    if (!drain_buffer_.empty())
-                        sub_max_seq[i] = drain_buffer_.back().seq;
-                    for (auto& e : drain_buffer_)
-                        buffer_.put(std::move(e));
-                }
-            }
-            executeConsecutive();
-
-            // Absorb any newly-ready subscribers (handles the race where
-            // a subscriber is notified after we started this loop).
-            SubscriberBase* sub = nullptr;
-            while (batch_count < kMaxReadyBatch &&
-                   ready_queue_.try_dequeue(sub))
-            {
-                (void)ready_sem_.try_acquire_for(
-                    std::chrono::milliseconds(0));
-                if (!sub) continue;
-                bool dup = false;
-                for (size_t j = 0; j < batch_count; ++j)
-                    if (ready_batch_[j] == sub) { dup = true; break; }
-                if (!dup)
-                {
-                    ready_batch_[batch_count] = sub;
-                    sub_max_seq[batch_count] = 0;
-                    ++batch_count;
-                    any_drained = true;
-                }
-            }
-        }
-    }
-
-    // ── Main loops ──
-
-    void SeqOrderedExecutor::spin()
-    {
-        if (spinning_.exchange(true))
-            return;
-
         drain_buffer_.reserve(kMaxDrainPerSubscriber * 2);
-
-        while (spinning_)
-        {
-            // Execute consecutive entries first
-            if (executeConsecutive() > 0)
-                continue;
-
-            // Gap at next_seq — collect unique ready subscribers, then interleaved drain
-            size_t batch_count = collectUniqueReady();
-            if (batch_count > 0)
-            {
-                drainAndExecute(batch_count);
-                continue;
-            }
-            
-            // No ready subscribers available, block-wait for one
-            auto sub = waitOneReady();
-            if (sub)
-                drainOneSubscriber(sub);
-        }
     }
 
-    void SeqOrderedExecutor::spinSome()
+    SeqOrderedCore::~SeqOrderedCore()
     {
-        for (;;)
-        {
-            // Collect unique ready subscribers (deduped)
-            size_t batch_count = collectUniqueReady();
-
-            if (batch_count > 0)
-            {
-                drainAndExecute(batch_count);
-                continue;
-            }
-
-            // No more ready subscribers — execute any remaining entries
-            if (executeConsecutive() == 0)
-                break;
-        }
+        shutdown();
     }
 
-    void SeqOrderedExecutor::handleSubscriber(SubscriberBase* sub)
+
+
+    void SeqOrderedCore::skipSeq(uint64_t seq)
     {
-        drainOneSubscriber(sub);
+        std::lock_guard lock(skipped_mutex_);
+        skipped_.insert(seq);
+        has_skipped_.store(true, std::memory_order_release);
     }
 
-    bool SeqOrderedExecutor::drainOneSubscriber(SubscriberBase* sub)
+    void SeqOrderedCore::skipSeqs(std::span<const uint64_t> seqs)
     {
-        if (!sub)
+        if (seqs.empty())
+            return;
+        // One lock for all of them: the spinning thread takes the same one
+        // every time it looks for the next number.
+        std::lock_guard lock(skipped_mutex_);
+        for (const uint64_t seq : seqs)
+            skipped_.insert(seq);
+        has_skipped_.store(true, std::memory_order_release);
+    }
+
+    bool SeqOrderedCore::stepOverSkipped()
+    {
+        if (!has_skipped_.load(std::memory_order_acquire))
             return false;
 
-        drain_buffer_.clear();
-        size_t drained = sub->drainExecSome(drain_buffer_, kMaxDrainPerSubscriber);
-        
-        for (auto& e : drain_buffer_)
-            buffer_.put(std::move(e));
-        
-        return drained > 0;
+        std::lock_guard lock(skipped_mutex_);
+        const uint64_t waiting_for = buffer_.nextSeq();
+        const uint64_t next = skipped_.skipFrom(waiting_for);
+        if (skipped_.empty())
+            has_skipped_.store(false, std::memory_order_release);
+        if (next == waiting_for)
+            return false; // not dropped: still on its way
+
+        buffer_.setNextSeq(next);
+        return true;
     }
 
-    size_t SeqOrderedExecutor::executeConsecutive()
+    void SeqOrderedCore::purge(SubscriberBase* sub)
+    {
+        last_drained_.erase(sub);
+
+        // Taken from it and waiting for their turn: these numbers will not
+        // be delivered any more.
+        std::lock_guard lock(skipped_mutex_);
+        buffer_.eraseIf(
+            [sub](const ExecEntry& e) { return e.obj == sub; },
+            [this](uint64_t seq) { skipped_.insert(seq); });
+        if (!skipped_.empty())
+            has_skipped_.store(true, std::memory_order_release);
+    }
+
+    // ── The executor's hooks ──
+
+    void SeqOrderedCore::onReady(SubscriberBase* sub)
+    {
+        // Far ahead of the number the buffer waits for: one message this
+        // turn, so that the subscriber holding that number catches up.
+        // spinSome() / spinAll() take everything that is ready, once.
+        size_t count = takingAllReady() ? std::numeric_limits<size_t>::max() : kMaxDrainPerSubscriber;
+        const uint64_t next = buffer_.nextSeq();
+        auto mark = last_drained_.find(sub);
+        if (!takingAllReady() && mark != last_drained_.end() && mark->second > next && mark->second - next >= kMaxWindow)
+            count = 1;
+
+        // Drained in the turn itself: the subscriber was taken off the ready
+        // queue and nothing else schedules it until a drain clears its flag
+        // (and queues it again if messages remain).
+        drain_buffer_.clear();
+        drain(sub, drain_buffer_, count);
+        if (drain_buffer_.empty())
+            return;
+
+        if (mark != last_drained_.end())
+            mark->second = drain_buffer_.back().seq;
+        else
+            last_drained_.emplace(sub, drain_buffer_.back().seq);
+        for (auto& e : drain_buffer_)
+            buffer_.put(std::move(e));
+    }
+
+    bool SeqOrderedCore::runHeld()
+    {
+        return executeConsecutive() > 0;
+    }
+
+    size_t SeqOrderedCore::executeConsecutive()
     {
         size_t executed = 0;
         ExecEntry entry;
-        
-        while (buffer_.try_pop_next(entry))
+
+        do
         {
-            entry.invoke(entry.obj, std::move(entry.msg));
-            ++executed;
-        }
-        
+            // As many as the call under way may run (spinOnce(): one).
+            while (mayRunCallback() && buffer_.tryPopNext(entry))
+            {
+                entry.run();
+                ranCallbacks(1);
+                ++executed;
+            }
+            if (!mayRunCallback())
+                break;
+            // Stuck on a number: carry on if it is one that was dropped.
+        } while (stepOverSkipped());
+
         return executed;
     }
 
-} // namespace lux::communication
+
+    // ── The public class ──
+
+    SeqOrderedExecutor::SeqOrderedExecutor() : ExecutorBase(std::make_unique<SeqOrderedCore>()) {}
+    SeqOrderedExecutor::~SeqOrderedExecutor() = default;
+
+    SeqOrderedExecutor::Stats SeqOrderedExecutor::stats() const
+    {
+        const ReorderBufferStats& s = static_cast<SeqOrderedCore&>(core()).stats();
+        return Stats{s.in_window, s.beyond_window, s.max_ahead, s.dropped_behind};
+    }
+    void   SeqOrderedExecutor::resetStats() { static_cast<SeqOrderedCore&>(core()).resetStats(); }
+    size_t SeqOrderedExecutor::heldCount() const { return static_cast<SeqOrderedCore&>(core()).heldCount(); }
+}

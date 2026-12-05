@@ -4,13 +4,12 @@
 
 namespace lux::communication
 {
-	class LUX_COMMUNICATION_PUBLIC SingleThreadedExecutor : public ExecutorBase
-	{
-	public:
-		SingleThreadedExecutor() = default;
-		~SingleThreadedExecutor() override;
-
-		void spinSome() override;
-		void handleSubscriber(SubscriberBase *sub) override;
-	};
+    /// Runs every callback on the thread that runs the executor, as the
+    /// messages come.
+    class LUX_COMMUNICATION_PUBLIC SingleThreadedExecutor final : public ExecutorBase
+    {
+    public:
+        SingleThreadedExecutor();
+        ~SingleThreadedExecutor() override;
+    };
 } // namespace lux::communication

@@ -1,3 +1,18 @@
+# builtin_msgs: the built-in message structs (*.st.h), and what images need
+# (reading image files: stb, and libjpeg-turbo where it is found).
+#
+# Plain C++ to work with: they need Eigen and no serialization library, and
+# travel between the processes of one machine as the bytes they are.  How they
+# become a portable wire format is the business of that format (codec/), for
+# programs that want one; nothing here knows of any.
+#
+# A struct says what message it is with the marks of message/msg_meta.hpp
+# (component message).  What the libraries that carry it need to know of it —
+# the message's name, its fields — is generated from the struct when this
+# library is built (<name>.meta.h, see message/cmake/lux_message_codegen.cmake)
+# and installed with the headers.  That needs lux-cxx's reflection generator
+# at build time; the library that comes out needs nothing of lux-cxx.
+
 # stb_image is vendored under third_party/stb (bundled single-header — no external dependency,
 # always-available fallback decoder for JPEG/PNG/BMP/...).
 # libjpeg-turbo is OPTIONAL: when present, ImageS decodes JPEG with it (bit-identical to OpenCV
@@ -5,100 +20,10 @@
 find_package(JPEG QUIET)
 find_package(Eigen3 CONFIG REQUIRED)
 
-include_component_cmake_scripts(lux::communication::protobuf)
-
-set(PROTO_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/protogen)
-
-set(BUILTIN_MSGS_PROTO_FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/timestamp.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/matrix3.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/matrix4.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/matrixn.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/vector2.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/vector3.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/vector4.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/vector5.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/common_msgs/vectorn.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/quaternion.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/point.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/pose.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/pose_stamped.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/transform.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/transform_stamped.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/accel.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/geometry_msgs/twist.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/camera_parameters.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/image.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/image_stamped.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/image_group.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/image_group_stamped.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/imu.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/imu_parameters.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/imu_stamped.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/navsat.proto
-    ${CMAKE_CURRENT_SOURCE_DIR}/msgs/lux/communication/builtin_msgs/sensor_msgs/navsat_stamped.proto
-)
-
-add_proto_library(
-    TARGET_NAME     builtin_msgs_protos
-	STATIC
-    INDEPENDENT_CODE
-    PROTOS          ${BUILTIN_MSGS_PROTO_FILES}
-    IMPORT_DIRS     ${CMAKE_CURRENT_SOURCE_DIR}/msgs
-    PROTOC_OUT_DIR  ${PROTO_GEN_DIR}
-    EXPORT_MACRO    LUX_COMMUNICATION_PUBLIC
-    INSERT_HEADERS  lux/communication/visibility.h
-)
-   
-target_include_directories(
-    builtin_msgs_protos
-    PUBLIC
-    ${LUX_GENERATE_HEADER_DIR}
-    ${PROTO_GEN_DIR}
-)
-
-target_compile_definitions(
-    builtin_msgs_protos
-    PRIVATE
-        LUX_COMMUNICATION_LIBRARY
-)
-
-set_target_properties(builtin_msgs_protos PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-set(PB_ST_CONVERTER_SRCS
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/timestamp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/matrix3.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/matrix4.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/matrixn.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/vector2.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/vector3.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/vector4.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/vector5.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/common_msgs/vectorn.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/quaternion.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/point.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/pose.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/pose_stamped.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/transform.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/transform_stamped.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/accel.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/geometry_msgs/twist.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/camera_parameters.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/image.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/image_stamped.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/image_group.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/image_group_stamped.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/imu.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/imu_parameters.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/imu_stamped.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/navsat.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/converter/sensor_msgs/navsat_stamped.cpp
-)
-
 add_component(
     COMPONENT_NAME  builtin_msgs
     NAMESPACE       lux::communication
-    SOURCE_FILES    ${PB_ST_CONVERTER_SRCS}
+    SOURCE_FILES    ${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_msgs/image.cpp
 )
 
 component_include_directories(
@@ -112,31 +37,22 @@ component_include_directories(
         include
 )
 
-component_add_internal_dependencies(
-    builtin_msgs
-    lux::communication::protobuf
-)
-
 target_link_libraries(
     builtin_msgs
     PUBLIC
         Eigen3::Eigen
-    PRIVATE
-        builtin_msgs_protos
 )
 
-component_proto_include_directories(
-	builtin_msgs
-	BUILD_TIME
-		${CMAKE_CURRENT_SOURCE_DIR}/msgs
-	INSTALL_TIME
-		msgs
+# message: the marks on the structs, and how they become bytes.
+component_add_internal_dependencies(
+    builtin_msgs
+    lux::communication::message
 )
 
 target_compile_definitions(
     builtin_msgs
     PRIVATE
-        LUX_COMMUNICATION_LIBRARY
+        LUX_BUILTIN_MSGS_LIBRARY
 )
 
 component_add_transitive_commands(
@@ -155,13 +71,50 @@ else()
     message(STATUS "builtin_msgs: libjpeg not found -> ImageS JPEG decode falls back to bundled stb_image")
 endif()
 
+# ── What the structs say of themselves ───────────────────────────────────────
+
+# (lux_target_add_message_meta() is the component message's, as for any
+# project with message structs of its own.)
+
+# The headers whose structs are messages.  (The others are aliases of Eigen
+# types, and ImageS, which has code of its own.)
+set(BUILTIN_MSGS_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set(BUILTIN_MSGS_DIR  ${BUILTIN_MSGS_ROOT}/lux/communication/builtin_msgs)
+set(BUILTIN_MSGS_MESSAGE_HEADERS
+    ${BUILTIN_MSGS_DIR}/common_msgs/timestamp.st.h
+    ${BUILTIN_MSGS_DIR}/geometry_msgs/accel.st.h
+    ${BUILTIN_MSGS_DIR}/geometry_msgs/pose.st.h
+    ${BUILTIN_MSGS_DIR}/geometry_msgs/pose_stamped.st.h
+    ${BUILTIN_MSGS_DIR}/geometry_msgs/transform.st.h
+    ${BUILTIN_MSGS_DIR}/geometry_msgs/transform_stamped.st.h
+    ${BUILTIN_MSGS_DIR}/geometry_msgs/twist.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/camera_parameters.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/image_group_stamped.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/image_stamped.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/imu.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/imu_parameters.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/imu_stamped.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/navsat.st.h
+    ${BUILTIN_MSGS_DIR}/sensor_msgs/navsat_stamped.st.h
+)
+# For the wire formats, which generate from the same headers (codec/).
+set_property(GLOBAL PROPERTY LUX_BUILTIN_MSGS_ROOT            "${BUILTIN_MSGS_ROOT}")
+set_property(GLOBAL PROPERTY LUX_BUILTIN_MSGS_MESSAGE_HEADERS "${BUILTIN_MSGS_MESSAGE_HEADERS}")
+
+set(BUILTIN_MSGS_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+lux_target_add_message_meta(
+    TARGET        builtin_msgs
+    INCLUDE_ROOT  ${BUILTIN_MSGS_ROOT}
+    HEADERS       ${BUILTIN_MSGS_MESSAGE_HEADERS}
+    OUTPUT_DIR    ${BUILTIN_MSGS_GENERATED_DIR}
+)
+
+install(
+    DIRECTORY   ${BUILTIN_MSGS_GENERATED_DIR}/include/
+    DESTINATION include
+)
+
 set(ENABLE_BUILTIN_MSGS_TEST ON CACHE BOOL "Enable builtin message test")
 if(ENABLE_BUILTIN_MSGS_TEST)
     add_subdirectory(test)
 endif()
-
-install(
-    DIRECTORY   ${PROTO_GEN_DIR}/lux
-    DESTINATION ${CMAKE_INSTALL_PREFIX}/include
-    PATTERN     PATTERN "*.cc" EXCLUDE
-)

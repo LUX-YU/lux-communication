@@ -1,0 +1,45 @@
+{# What a message header says of its structs to the libraries that carry
+    them: the message's name, and its fields.  Included by the header itself.
+
+    Data besides the reflection of the header: `custom`, the description of
+    the set the header belongs to (lux_message_codegen.cmake); of it, this
+    uses  custom.files[<this header>]: { header, package, namespace }. #}{% set file = at(custom.files, logical_path) %}// Generated from {{ file.header }} when the project was built
+// (lux_target_add_message_meta).  Do not edit: change the struct.
+//
+// Included by that header itself, at its end: what is said here about a
+// struct is known wherever the struct is.
+#pragma once
+#include <concepts>
+#include <string_view>
+#include <type_traits>
+
+#include "lux/communication/message/native.hpp"
+{% set eigen = false %}{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if type_is_specialization(field.type_id, "Eigen::Matrix") or type_is_specialization(field.type_id, "Eigen::Quaternion") %}{% set eigen = true %}{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}{% if type_is_specialization(type_argument_type_id(field.type_id, 0), "Eigen::Matrix") or type_is_specialization(type_argument_type_id(field.type_id, 0), "Eigen::Quaternion") %}{% set eigen = true %}{% endif %}{% endif %}{% endfor %}{% endfor %}{% if eigen %}#include "lux/communication/message/native_eigen.hpp" // a field is an Eigen type
+{% endif %}
+namespace {{ file.namespace }}
+{
+{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% set message = annotation_get(decl, "name") %}    // ── {{ message }} ──
+
+    /// The message's name: the same in every build, and in every format.
+    constexpr std::string_view lux_message_name(const ::{{ decl.fq_name }}*) noexcept
+    {
+        return "{{ file.package }}.{{ message }}";
+    }
+
+    /// The fields of the message, in the order of their numbers.
+    template <typename Visitor, typename Message>
+        requires std::same_as<std::remove_const_t<Message>, ::{{ decl.fq_name }}>
+    void lux_visit_fields(Visitor&& visit, Message& msg)
+    {
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}        visit("{{ field.name }}", msg.{{ field.name }});
+{% endif %}{% endfor %}    }
+
+    /// The types of all its members, including those that are no field of
+    /// the message.  Declared only.
+    auto lux_field_types(const ::{{ decl.fq_name }}*) -> ::lux::communication::message::native::Fields<
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}        decltype(::{{ decl.fq_name }}::{{ field.name }}){% if not loop.is_last %},{% endif %}
+{% endfor %}    >;
+
+    LUX_MESSAGE_NATIVE_HOOKS(::{{ decl.fq_name }})
+
+{% endfor %}} // namespace {{ file.namespace }}

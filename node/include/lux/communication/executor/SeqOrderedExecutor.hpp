@@ -1,98 +1,52 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 #include <lux/communication/ExecutorBase.hpp>
-#include <lux/communication/ReorderBuffer.hpp>
 
 namespace lux::communication
 {
-	/**
-	 * @brief Executor that processes callbacks strictly by global sequence number.
-	 *        Ensures that callbacks are executed in the exact order messages were published,
-	 *        regardless of which subscriber receives them.
-	 *
-	 *        Key optimizations:
-	 *        1. Ring buffer with O(1) insert/pop for reordering
-	 *        2. Bounded drain (drainExecSome) - only drain a small batch per subscriber
-	 *        3. "Execute first, drain on gap" strategy - prioritize execution over draining
-	 *        4. Round-robin subscriber scheduling via re-notify
-	 */
-	class LUX_COMMUNICATION_PUBLIC SeqOrderedExecutor : public ExecutorBase
-	{
-	public:
-		SeqOrderedExecutor() = default;
-		~SeqOrderedExecutor() override;
+    /// Runs callbacks in the order their messages reached this executor, across
+    /// all its subscribers: each message is numbered as it is queued for one of
+    /// them (in the executor's own count), and delivered in that order.  Within
+    /// the process that is the order they were published in; messages from
+    /// other processes take their place as they arrive.
+    ///
+    /// In each round of the executor's loop every subscriber with messages
+    /// hands over a few (a turn: a bounded number) into a
+    /// reorder buffer, and then whatever is consecutive from the next number
+    /// on runs.  A subscriber with messages left has its next turn in the
+    /// next round, so the one holding the next number is never far off.
+    ///
+    /// - Ring buffer with O(1) insert/pop for reordering.
+    /// - A subscriber far ahead of the next number hands over one message
+    ///   per turn until the others catch up: the reorder window stays small.
+    ///
+    /// A message that is numbered and then dropped (KeepLast, Lifespan,
+    /// a stopped subscriber) is reported to the executor, which steps
+    /// over its number instead of waiting for it.
+    class LUX_COMMUNICATION_PUBLIC SeqOrderedExecutor final : public ExecutorBase
+    {
+    public:
+        SeqOrderedExecutor();
+        ~SeqOrderedExecutor() override;
 
-		void spinSome() override;
-		void spin() override;
-		void stop() override;
+        /// How the reordering has gone so far, for performance monitoring.
+        /// The counters are the spinning thread's own: ask from the thread that
+        /// runs the executor (a callback, between spinSome() calls), or once
+        /// it has stopped — as for heldCount() and resetStats().
+        struct Stats
+        {
+            uint64_t in_window   = 0; ///< entries that fitted the reorder ring
+            uint64_t beyond_window       = 0; ///< entries beyond the ring's window (kept aside)
+            uint64_t max_ahead    = 0; ///< the furthest an entry was ahead of the next number
+            uint64_t dropped_behind = 0; ///< entries dropped for being behind the next number
+        };
+        Stats stats() const;
+        void  resetStats();
 
-		/**
-		 * @brief Get diagnostic statistics for performance monitoring.
-		 */
-		const ReorderBufferStats &stats() const { return buffer_.stats(); }
-
-		/**
-		 * @brief Reset diagnostic statistics.
-		 */
-		void reset_stats() { buffer_.reset_stats(); }
-
-		/**
-		 * @brief Get current pending size in reorder buffer.
-		 */
-		size_t pending_size() const { return buffer_.pending_size(); }
-
-	protected:
-		bool checkRunnable() override;
-		void handleSubscriber(SubscriberBase *sub) override;
-
-	private:
-		/**
-		 * @brief Try to execute as many consecutive entries as possible.
-		 * @return Number of entries executed
-		 */
-		size_t executeConsecutive();
-
-		/**
-		 * @brief Drain one subscriber with bounded count.
-		 * @return true if any entries were drained
-		 */
-		bool drainOneSubscriber(SubscriberBase *sub);
-
-		/**
-		 * @brief Collect unique ready subscribers from ready_queue_ into ready_batch_.
-		 *        Deduplicates to prevent the same subscriber from being drained
-		 *        multiple times per round (caused by drainExecSome re-notification).
-		 * @return Number of unique subscribers collected
-		 */
-		size_t collectUniqueReady();
-
-		/**
-		 * @brief Interleaved drain + execute loop over the collected batch.
-		 *        Drains a small batch from each subscriber, then executes consecutive
-		 *        entries.  Repeats until all subscriber queues are empty.
-		 */
-		void drainAndExecute(size_t batch_count);
-
-	private:
-		// Default items to drain per subscriber per round.
-		static constexpr size_t kMaxDrainPerSubscriber = 32;
-
-		// Adaptive throttle: when a subscriber's max drained seq exceeds
-		// next_seq by this much, throttle its drain to 1 item so the
-		// gap-filling subscriber catches up.  Keeps the reorder window
-		// bounded at roughly kMaxWindow + one batch span.
-		static constexpr uint64_t kMaxWindow = 128;
-
-		// Max unique subscribers to collect per drain phase.
-		static constexpr size_t kMaxReadyBatch = 64;
-
-		ReorderBuffer buffer_; // Ring buffer with O(1) reordering + fallback
-
-		// Reusable buffer for drainOneSubscriber (avoid allocation per call)
-		std::vector<ExecEntry> drain_buffer_;
-
-		// Batch buffer: collect unique ready subscribers before draining
-		SubscriberBase* ready_batch_[kMaxReadyBatch]{};
-	};
-
+        /// How many messages are held, waiting for the numbers before them.
+        size_t heldCount() const;
+    };
 } // namespace lux::communication

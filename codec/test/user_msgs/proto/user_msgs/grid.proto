@@ -1,0 +1,11 @@
+// Written by hand: GridS is no message struct (see user_msgs/grid.hpp).
+syntax = "proto3";
+
+package user_msgs;
+
+message Grid {
+    optional uint32 rows = 1;
+    optional uint32 cols = 2;
+    // rows x cols values, row by row
+    repeated float cells = 3;
+}

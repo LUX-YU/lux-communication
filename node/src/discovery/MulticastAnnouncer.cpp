@@ -1,67 +1,42 @@
 #include "lux/communication/discovery/MulticastAnnouncer.hpp"
-#include "lux/communication/discovery/ShmRegistryDefs.hpp" // fnv1a_64
-#include "lux/communication/platform/PlatformDefs.hpp"
-#include "lux/communication/UdpMultiCast.hpp"
 
-#include <cstring>
 #include <chrono>
-#include <thread>
+#include <string>
+
+#include "lux/communication/Report.hpp"
 
 namespace lux::communication::discovery
 {
-    MulticastAnnouncer::MulticastAnnouncer() = default;
+    MulticastAnnouncer::MulticastAnnouncer(const MulticastConfig &config) : config_(config)
+    {
+        // One socket to send from, for as long as discovery runs.  Packets
+        // leave by the configured interface, reach the other processes of
+        // this machine as well, and stay in this network.
+        const bool ok = tx_.open() &&
+                        (config_.local_address.isAny() || tx_.setMulticastInterface(config_.local_address)) &&
+                        tx_.setMulticastLoop(true) && tx_.setMulticastTtl(1);
+        if (!ok)
+        {
+            communication::detail::report(DiagnosticCode::MulticastSendFailed, {},
+                                          "interface " + config_.local_address.toString());
+            tx_.close();
+        }
+    }
 
     MulticastAnnouncer::~MulticastAnnouncer()
     {
         stopListening();
     }
 
-    // ──────── Send helpers ────────
+    // ──────── Send ────────
 
-    void MulticastAnnouncer::announce(
-        const DiscoveryPacket &pkt, int repeat_count, int interval_ms)
+    void MulticastAnnouncer::send(const DiscoveryPacket &pkt)
     {
-        lux::communication::UdpMultiCast mc{kDiscoveryGroup, kDiscoveryPort};
-
-        for (int i = 0; i < repeat_count; ++i)
-        {
-            // UdpMultiCast::send takes void* (non-const); the data is not mutated.
-            mc.send(const_cast<void *>(static_cast<const void *>(&pkt)),
-                    sizeof(DiscoveryPacket));
-            if (i + 1 < repeat_count)
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
-            }
-        }
-    }
-
-    void MulticastAnnouncer::withdraw(const DiscoveryPacket &pkt)
-    {
-        lux::communication::UdpMultiCast mc{kDiscoveryGroup, kDiscoveryPort};
-        mc.send(const_cast<void *>(static_cast<const void *>(&pkt)),
-                sizeof(DiscoveryPacket));
-    }
-
-    void MulticastAnnouncer::query(
-        const std::string &topic_name,
-        uint64_t type_hash,
-        uint64_t domain_id,
-        uint8_t role)
-    {
-        DiscoveryPacket pkt{};
-        pkt.type = static_cast<uint8_t>(PacketType::Query);
-        pkt.role = role;
-        pkt.domain_id = domain_id;
-        pkt.topic_name_hash = fnv1a_64(topic_name);
-        pkt.type_hash = type_hash;
-        pkt.pid = platform::currentPid();
-        pkt.timestamp_ns = platform::steadyNowNs();
-
-        std::strncpy(pkt.topic_name, topic_name.c_str(), sizeof(pkt.topic_name) - 1);
-        auto hn = platform::currentHostname();
-        std::strncpy(pkt.hostname, hn.c_str(), sizeof(pkt.hostname) - 1);
-
-        announce(pkt, 3, 50);
+        if (!tx_.isValid())
+            return; // said so when it was set up
+        // A datagram that cannot go now is like one lost on the way: the
+        // heartbeats repeat everything.
+        (void)tx_.sendTo(&pkt, sizeof(pkt), platform::Ipv4Endpoint{config_.group, config_.port});
     }
 
     // ──────── Receive ────────
@@ -85,29 +60,36 @@ namespace lux::communication::discovery
 
     void MulticastAnnouncer::listenLoop(PacketCallback callback)
     {
-        lux::communication::UdpMultiCast mc{kDiscoveryGroup, kDiscoveryPort};
-        mc.bind();
-        mc.joinGroup();
-        mc.setRecvTimeout(200); // 200 ms – lets us re-check listening_ flag
+        // Every process of the machine listens on the same port: shared.
+        platform::UdpSocket rx;
+        if (!rx.bind({platform::Ipv4Address::any(), config_.port}, /*shared=*/true) ||
+            !rx.joinGroup(config_.group, config_.local_address))
+        {
+            // Nothing would ever arrive: say so instead of listening to nothing.
+            communication::detail::report(DiagnosticCode::MulticastListenFailed, {},
+                         config_.group.toString() + ":" + std::to_string(config_.port) + " on interface " +
+                             config_.local_address.toString());
+            return;
+        }
+        rx.setNonBlocking(true); // what waitReadable() saw may be gone by the time it is read
 
-        char buffer[1024]{};
-        lux::communication::SockAddr from{};
-
+        alignas(DiscoveryPacket) char buffer[sizeof(DiscoveryPacket) + 1];
         while (listening_.load(std::memory_order_relaxed))
         {
-            int received = mc.recvFrom(buffer, sizeof(buffer), from);
-            if (received < static_cast<int>(sizeof(DiscoveryPacket)))
-            {
-                continue; // timeout or runt packet
-            }
+            // A short wait, so that stopListening() is noticed.
+            if (!rx.waitReadable(std::chrono::milliseconds{200}))
+                continue;
+
+            platform::Ipv4Endpoint from;
+            const int received = rx.recvFrom(buffer, sizeof(buffer), from);
+            if (received != static_cast<int>(sizeof(DiscoveryPacket)))
+                continue; // nothing, or not one of ours
 
             const auto &pkt = *reinterpret_cast<const DiscoveryPacket *>(buffer);
             if (!isValidPacket(pkt))
                 continue;
 
-            callback(pkt,
-                     static_cast<uint32_t>(from.addr),
-                     static_cast<uint16_t>(from.port));
+            callback(pkt, from.addr);
         }
     }
 

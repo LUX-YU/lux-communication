@@ -1,49 +1,24 @@
 #include "lux/communication/ExecutorBase.hpp"
-#include "lux/communication/NodeBase.hpp"
-#include "lux/communication/SubscriberBase.hpp"
 
-namespace lux::communication 
-{  
-    ExecutorBase::ExecutorBase() : spinning_(false) {}
-    ExecutorBase::~ExecutorBase() { stop(); }
+#include <utility>
 
-    void ExecutorBase::addNode(NodeBase* node)
-    {
-        std::lock_guard<std::mutex> lock(nodes_mutex_);
-        auto idx = nodes_.insert(node);
-        node->setExecutor(idx, this);
-    }
+#include "lux/communication/ExecutorCore.hpp"
 
-    void ExecutorBase::removeNode(NodeBase* node)
-    {
-        std::lock_guard<std::mutex> lock(nodes_mutex_);
-        if (nodes_.erase(node->idInExecutor()))
-        {
-            node->setExecutor(std::numeric_limits<size_t>::max(), nullptr);
-        }
-    }
+namespace lux::communication
+{
+    ExecutorBase::ExecutorBase(std::unique_ptr<ExecutorCore> core) : core_(std::move(core)) {}
 
-    void ExecutorBase::waitCondition()
-    {
-        std::unique_lock<std::mutex> lock(cv_mutex_);
-        cv_.wait(
-            lock,
-            [this]
-            {
-                return !spinning_.load() || checkRunnable();
-            }
-        );
-    }
+    // The core's destructor does the work: it stops, waits for the threads
+    // still running it, and lets go of the nodes.
+    ExecutorBase::~ExecutorBase() = default;
 
-    void ExecutorBase::notifyCondition()
-    {
-        std::lock_guard lk(cv_mutex_);
-        cv_.notify_all();
-    }
-
-    bool ExecutorBase::checkRunnable()
-    {
-        return ready_queue_.size_approx() > 0;
-    }
-
-} // namespace lux::communication
+    bool ExecutorBase::addNode(Node& node) { return core_->addNode(node); }
+    void ExecutorBase::removeNode(Node& node) { core_->removeNode(node); }
+    void ExecutorBase::spin() { core_->spin(); }
+    void ExecutorBase::spinOnce(std::chrono::nanoseconds timeout) { core_->spinOnce(timeout); }
+    void ExecutorBase::spinSome(std::chrono::nanoseconds max_duration) { core_->spinSome(max_duration); }
+    void ExecutorBase::spinAll(std::chrono::nanoseconds max_duration) { core_->spinAll(max_duration); }
+    void ExecutorBase::start() { core_->start(); }
+    void ExecutorBase::stop() { core_->stop(); }
+    void ExecutorBase::join() { core_->join(); }
+}

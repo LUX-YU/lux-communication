@@ -1,0 +1,5 @@
+{
+    "types": {
+        "user_msgs::GridS": { "fbs": "user_msgs.fbs.Grid", "file": "user_msgs/grid.fbs", "header": "user_msgs/grid_fb.hpp" }
+    }
+}

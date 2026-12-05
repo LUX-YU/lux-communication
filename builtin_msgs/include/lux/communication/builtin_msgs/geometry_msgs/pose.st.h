@@ -1,13 +1,14 @@
 #pragma once
 #include "point.st.h"
 #include "quaternion.st.h"
+#include "lux/communication/message/msg_meta.hpp"
 
 namespace lux::communication::builtin_msgs::geometry_msgs
 {
-	struct PoseS
+	struct LUX_MSG_STRUCT(Pose) PoseS
 	{
-		PointS		position;
-		QuaternionS	orientation;
+		LUX_MSG_FIELD(1) PointS		position;
+		LUX_MSG_FIELD(2) QuaternionS	orientation;
 
 		Eigen::Matrix4d SE3() const
 		{
@@ -17,6 +18,10 @@ namespace lux::communication::builtin_msgs::geometry_msgs
 			return mat;
 		}
 	};
-
-	using PoseGeoS = Eigen::Isometry3d;
 }
+
+// What the structs above say of themselves to the libraries that carry them
+// (generated from this header when the library is built; see builtin_msgs/README.md).
+#ifndef __LUX_PARSE_TIME__
+#include "lux/communication/builtin_msgs/geometry_msgs/pose.meta.h"
+#endif

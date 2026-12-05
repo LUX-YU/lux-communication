@@ -1,73 +1,116 @@
 #include <lux/communication/transport/ShmDataPool.hpp>
-#include <lux/communication/platform/PlatformDefs.hpp>
+#include <lux/communication/platform/Process.hpp>
 
-#include <cassert>
-#include <cstring>
-#include <stdexcept>
+#include <algorithm>
 #include <new>
+#include <utility>
 
 namespace lux::communication::transport
 {
-    ShmDataPool::ShmDataPool(const std::string &shm_name, uint64_t capacity,
-                             uint32_t min_block, bool use_huge)
-        : shm_name_(shm_name), is_creator_(true)
+    ShmResult<ShmDataPool> ShmDataPool::create(const std::string &shm_name, uint64_t capacity,
+                                               uint32_t min_block, bool use_huge)
     {
+        // Blocks are aligned like their header; open() checks that.
+        min_block = std::max<uint32_t>(min_block, alignof(BlockHeader));
+        min_block = (min_block + alignof(BlockHeader) - 1) / alignof(BlockHeader) * alignof(BlockHeader);
         if (capacity < sizeof(BlockHeader) + min_block)
-            throw std::invalid_argument("ShmDataPool: capacity too small");
+            return shmFailure(ShmError::InvalidArgument);
 
         const size_t total = sizeof(PoolHeader) + capacity;
-        const std::string platform_name = platform::shmPlatformName(shm_name);
-        const auto huge_opt = use_huge ? platform::HugePageOption::TryHuge
+                const auto huge_opt = use_huge ? platform::HugePageOption::TryHuge
                                        : platform::HugePageOption::None;
 
-        shm_ = platform::SharedMemorySegment::open(platform_name, total, /*create=*/true, huge_opt);
-        if (!shm_)
-            throw std::runtime_error("ShmDataPool: failed to create SHM segment: " + shm_name);
+        ShmDataPool pool;
+        pool.shm_name_ = shm_name;
+        pool.is_creator_ = true;
 
-        base_ = static_cast<char *>(shm_->data());
-        header_ = reinterpret_cast<PoolHeader *>(base_);
+        if (!platform::SharedMemorySegment::roomFor(total))
+            return shmFailure(ShmError::NoSpace);
 
-        header_->magic = kPoolMagic;
-        header_->version = kPoolVersion;
-        header_->capacity = capacity;
-        header_->min_block_size = min_block;
-        header_->pad0_ = 0;
-        header_->allocated_bytes.store(0, std::memory_order_relaxed);
+        // As for a ring: the name is its creator's alone, so what is there
+        // already is a leftover.
+        platform::SharedMemorySegment::remove(shm_name);
+        pool.shm_ = platform::SharedMemorySegment::open(shm_name, total, /*create=*/true, huge_opt);
+        if (!pool.shm_)
+            return shmFailure(ShmError::MapFailed);
 
-        initFreeList();
+        pool.base_ = static_cast<char *>(pool.shm_->data());
+        pool.header_ = reinterpret_cast<PoolHeader *>(pool.base_);
+
+        // Not ready until the magic is back (below).  It can be there already:
+        // where an object lives as long as anybody has it open, this may be a
+        // pool of this name that somebody still has mapped.
+        pool.header_->magic.store(0, std::memory_order_seq_cst);
+        pool.header_->version = kPoolVersion;
+        pool.header_->capacity = capacity;
+        pool.header_->min_block_size = min_block;
+        pool.header_->pad0_ = 0;
+        pool.header_->allocated_bytes.store(0, std::memory_order_relaxed);
+        pool.initFreeList();
+
+        // Magic last: open() must not accept a pool that is still being set up.
+        pool.header_->magic.store(kPoolMagic, std::memory_order_release);
+        return pool;
     }
 
-    std::unique_ptr<ShmDataPool> ShmDataPool::openExisting(const std::string &shm_name)
+    ShmResult<ShmDataPool> ShmDataPool::open(const std::string &shm_name)
     {
-        const std::string platform_name = platform::shmPlatformName(shm_name);
+        
+        ShmDataPool pool;
+        pool.shm_name_ = shm_name;
+        pool.is_creator_ = false;
 
-        // First open just to read the header and discover the real size.
-        auto *shm_probe = platform::SharedMemorySegment::open(
-            platform_name, sizeof(PoolHeader), /*create=*/false);
-        if (!shm_probe)
-            throw std::runtime_error("ShmDataPool::openExisting: cannot open SHM: " + shm_name);
+        // All of it, in one step: its header says how large it is, and a
+        // pool that is mapped stays, whatever its creator does next.  (A
+        // look at the header first and a second open for the rest would
+        // leave a moment in which the creator can remove it.)
+        pool.shm_ = platform::SharedMemorySegment::openExisting(shm_name);
+        if (!pool.shm_)
+            return shmFailure(ShmError::NotFound);
+        if (pool.shm_->size() < sizeof(PoolHeader))
+            return shmFailure(ShmError::InvalidHeader);
 
-        auto *probe_hdr = static_cast<const PoolHeader *>(shm_probe->data());
-        if (probe_hdr->magic != kPoolMagic || probe_hdr->version != kPoolVersion)
-        {
-            delete shm_probe;
-            throw std::runtime_error("ShmDataPool::openExisting: invalid pool header");
-        }
-        const size_t total = sizeof(PoolHeader) + probe_hdr->capacity;
-        delete shm_probe;
+        // The magic goes in last: a pool still being set up is not ready.
+        const auto *hdr = static_cast<const PoolHeader *>(pool.shm_->data());
+        if (hdr->magic.load(std::memory_order_acquire) != kPoolMagic || hdr->version != kPoolVersion)
+            return shmFailure(ShmError::InvalidHeader);
 
-        // Re-open with full size.
-        auto *shm_full = platform::SharedMemorySegment::open(platform_name, total, /*create=*/false);
-        if (!shm_full)
-            throw std::runtime_error("ShmDataPool::openExisting: failed to remap full pool");
+        // The header is another process's word for how large the pool is;
+        // what is mapped is what there is.  Blocks are found by that word.
+        if (hdr->capacity > pool.shm_->size() - sizeof(PoolHeader))
+            return shmFailure(ShmError::SizeMismatch);
+        // Blocks are aligned and at least this large: a header that says
+        // otherwise is not one of ours.
+        if (hdr->min_block_size == 0 || hdr->min_block_size % alignof(BlockHeader) != 0)
+            return shmFailure(ShmError::InvalidHeader);
 
-        auto pool = std::unique_ptr<ShmDataPool>(new ShmDataPool());
-        pool->shm_ = shm_full;
-        pool->base_ = static_cast<char *>(shm_full->data());
-        pool->header_ = reinterpret_cast<PoolHeader *>(pool->base_);
-        pool->shm_name_ = shm_name;
-        pool->is_creator_ = false;
+        // A second look: a pool that was being set up again while its
+        // header was read (see create()) is not ready either.
+        if (hdr->magic.load(std::memory_order_acquire) != kPoolMagic) // as it is now
+            return shmFailure(ShmError::InvalidHeader);
+
+        pool.base_ = static_cast<char *>(pool.shm_->data());
+        pool.header_ = reinterpret_cast<PoolHeader *>(pool.base_);
         return pool;
+    }
+
+    ShmDataPool::ShmDataPool(ShmDataPool &&other) noexcept
+        : shm_(std::move(other.shm_)),
+          header_(std::exchange(other.header_, nullptr)),
+          base_(std::exchange(other.base_, nullptr)),
+          shm_name_(std::move(other.shm_name_)),
+          is_creator_(other.is_creator_)
+    {
+    }
+
+    ShmDataPool &ShmDataPool::operator=(ShmDataPool &&other) noexcept
+    {
+        if (this != &other)
+        {
+            this->~ShmDataPool();
+            new (this) ShmDataPool(std::move(other));
+        }
+        return *this;
     }
 
     ShmDataPool::~ShmDataPool()
@@ -76,8 +119,7 @@ namespace lux::communication::transport
         {
             if (is_creator_)
                 shm_->unlink();
-            delete shm_;
-            shm_ = nullptr;
+            shm_.reset();
         }
     }
 
@@ -87,8 +129,6 @@ namespace lux::communication::transport
         const uint64_t block_offset = sizeof(PoolHeader);
         auto *block = reinterpret_cast<BlockHeader *>(base_ + block_offset);
 
-        block->state.store(static_cast<uint32_t>(BlockState::Free),
-                           std::memory_order_relaxed);
         block->ref_count.store(0, std::memory_order_relaxed);
         block->data_size = 0;
         block->total_size = static_cast<uint32_t>(header_->capacity);
@@ -104,63 +144,63 @@ namespace lux::communication::transport
             static_cast<uint32_t>(sizeof(BlockHeader)) + size, 16);
         const uint32_t min_split = static_cast<uint32_t>(sizeof(BlockHeader)) + header_->min_block_size;
 
-        // Walk free-list (single-writer, no CAS needed for traversal).
-        uint64_t prev_offset = 0; // 0 means head
-        uint64_t cur_offset = header_->free_head.load(std::memory_order_acquire);
-
-        while (cur_offset != 0)
+        // The free list has one consumer (this function, which the publisher
+        // never runs concurrently with itself) and many producers: whichever
+        // process drops the last reference to a block pushes it at the head
+        // with a CAS.  Links between blocks already in the list are therefore
+        // ours alone, but the head is not: it is only replaced with a CAS,
+        // and if a release slipped in we walk the list again.
+        for (;;)
         {
-            auto *block = reinterpret_cast<BlockHeader *>(base_ + cur_offset);
+            bool raced = false;
+            uint64_t prev_offset = 0; // 0 means head
+            uint64_t cur_offset = header_->free_head.load(std::memory_order_acquire);
 
-            if (block->total_size >= needed)
+            while (cur_offset != 0)
             {
-                // ── Found a fit ──
-
-                // Check if we can split.
-                const uint32_t remainder = block->total_size - needed;
-                if (remainder >= min_split)
+                auto *block = reinterpret_cast<BlockHeader *>(base_ + cur_offset);
+                if (block->total_size < needed)
                 {
-                    // Split: create a new free block after the allocated portion.
-                    uint64_t new_free_offset = cur_offset + needed;
-                    auto *new_free = reinterpret_cast<BlockHeader *>(base_ + new_free_offset);
-                    new_free->state.store(static_cast<uint32_t>(BlockState::Free),
-                                          std::memory_order_relaxed);
-                    new_free->ref_count.store(0, std::memory_order_relaxed);
-                    new_free->data_size = 0;
-                    new_free->total_size = remainder;
-                    new_free->next_free = block->next_free;
-                    new_free->pad_ = 0;
+                    prev_offset = cur_offset;
+                    cur_offset = block->next_free;
+                    continue;
+                }
 
-                    block->total_size = needed;
+                // Found a fit.  Take the block out of the list; if it is big
+                // enough, its tail stays in as a new free block.
+                const uint32_t remainder = block->total_size - needed;
+                const bool split = remainder >= min_split;
+                uint64_t replacement = block->next_free;
+                if (split)
+                {
+                    replacement = cur_offset + needed;
+                    auto *tail = reinterpret_cast<BlockHeader *>(base_ + replacement);
+                    tail->ref_count.store(0, std::memory_order_relaxed);
+                    tail->data_size = 0;
+                    tail->total_size = remainder;
+                    tail->next_free = block->next_free;
+                    tail->pad_ = 0;
+                }
 
-                    // Update linked list to replace current block with new_free.
-                    if (prev_offset == 0)
+                if (prev_offset == 0)
+                {
+                    uint64_t expected = cur_offset;
+                    if (!header_->free_head.compare_exchange_strong(
+                            expected, replacement,
+                            std::memory_order_release, std::memory_order_acquire))
                     {
-                        header_->free_head.store(new_free_offset, std::memory_order_release);
-                    }
-                    else
-                    {
-                        auto *prev = reinterpret_cast<BlockHeader *>(base_ + prev_offset);
-                        prev->next_free = new_free_offset;
+                        raced = true; // nothing of the list was changed yet
+                        break;
                     }
                 }
                 else
                 {
-                    // No split — remove entire block from free-list.
-                    if (prev_offset == 0)
-                    {
-                        header_->free_head.store(block->next_free, std::memory_order_release);
-                    }
-                    else
-                    {
-                        auto *prev = reinterpret_cast<BlockHeader *>(base_ + prev_offset);
-                        prev->next_free = block->next_free;
-                    }
+                    reinterpret_cast<BlockHeader *>(base_ + prev_offset)->next_free = replacement;
                 }
 
-                // Initialise block as Allocated.
-                block->state.store(static_cast<uint32_t>(BlockState::Allocated),
-                                   std::memory_order_relaxed);
+                if (split)
+                    block->total_size = needed;
+
                 block->ref_count.store(ref_count, std::memory_order_release);
                 block->data_size = size;
                 block->next_free = 0;
@@ -170,48 +210,59 @@ namespace lux::communication::transport
                 // Payload starts right after BlockHeader.
                 char *payload = base_ + cur_offset + sizeof(BlockHeader);
                 const uint64_t payload_offset = cur_offset + sizeof(BlockHeader);
-                const uint64_t rc_offset = cur_offset + offsetof(BlockHeader, ref_count);
 
-                return AllocResult{payload, payload_offset, rc_offset};
+                return AllocResult{payload, payload_offset};
             }
 
-            prev_offset = cur_offset;
-            cur_offset = block->next_free;
+            if (!raced)
+                return AllocResult{nullptr, 0}; // pool is full
         }
-
-        // Pool is full.
-        return AllocResult{nullptr, 0, 0};
     }
 
-    const void *ShmDataPool::read(uint64_t pool_offset) const
+    // Offsets arrive from other processes (in ring slots), so they are checked
+    // against the segment before anything is read or written through them.
+
+    const void *ShmDataPool::read(uint64_t pool_offset, uint32_t size) const
     {
-        if (pool_offset == 0 || pool_offset >= sizeof(PoolHeader) + header_->capacity)
+        const uint64_t end = sizeof(PoolHeader) + header_->capacity;
+        if (pool_offset < sizeof(PoolHeader) + sizeof(BlockHeader) ||
+            pool_offset > end || size > end - pool_offset)
             return nullptr;
         return base_ + pool_offset;
     }
 
-    void ShmDataPool::release(uint64_t ref_count_offset)
+    BlockHeader *ShmDataPool::blockOf(uint64_t pool_offset)
     {
-        auto *rc = reinterpret_cast<std::atomic<uint32_t> *>(base_ + ref_count_offset);
-        const uint32_t old = rc->fetch_sub(1, std::memory_order_acq_rel);
-        if (old == 1)
+        const uint64_t end = sizeof(PoolHeader) + header_->capacity;
+        if (pool_offset < sizeof(PoolHeader) + sizeof(BlockHeader) || pool_offset > end ||
+            (pool_offset - sizeof(BlockHeader)) % alignof(BlockHeader) != 0)
+            return nullptr;
+        return reinterpret_cast<BlockHeader *>(base_ + pool_offset - sizeof(BlockHeader));
+    }
+
+    void ShmDataPool::retain(uint64_t pool_offset)
+    {
+        if (auto *block = blockOf(pool_offset))
+            block->ref_count.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void ShmDataPool::release(uint64_t pool_offset)
+    {
+        auto *block = blockOf(pool_offset);
+        if (!block)
+            return;
+
+        if (block->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
-            // Last reader — return block to free-list.
-            // BlockHeader starts at (ref_count_offset - offsetof(BlockHeader, ref_count)).
-            const uint64_t block_offset = ref_count_offset - offsetof(BlockHeader, ref_count);
-            auto *block = reinterpret_cast<BlockHeader *>(base_ + block_offset);
-
+            // The last reference: the block goes back to the free list.
             header_->allocated_bytes.fetch_sub(block->total_size, std::memory_order_relaxed);
-
-            returnToFreeList(block_offset);
+            returnToFreeList(pool_offset - sizeof(BlockHeader));
         }
     }
 
     void ShmDataPool::returnToFreeList(uint64_t block_offset)
     {
         auto *block = reinterpret_cast<BlockHeader *>(base_ + block_offset);
-        block->state.store(static_cast<uint32_t>(BlockState::Free),
-                           std::memory_order_relaxed);
         block->data_size = 0;
 
         // CAS head-insert (multi-process safe).

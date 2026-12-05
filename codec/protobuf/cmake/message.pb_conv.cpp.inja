@@ -1,0 +1,46 @@
+{# The struct <-> protobuf conversions of one message header: the two
+    functions of protobuf::Converter<struct>, which message.pb_conv.h.inja
+    declares.
+
+    A field is converted by the conversion of its own type, whatever that is:
+    another generated message, or a hand-written one.  A std::vector is a
+    repeated field; so is a std::array, of which a message may hold fewer
+    elements (the rest are made empty) or more (left out). #}{% set file = at(custom.files, logical_path) %}// Generated from {{ file.header }} when the project was built
+// (lux_target_add_protobuf_messages).  Do not edit: change the struct.
+#include "{{ file.pb_conv_header }}"
+
+#include <cstddef>
+
+namespace lux::communication::codec::protobuf
+{
+{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}    void Converter<::{{ decl.fq_name }}>::toWire(const ::{{ decl.fq_name }}& in, Message& out)
+    {
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% if t.__kind == "BuiltinType" %}        out.set_{{ field.name }}(in.{{ field.name }});
+{% else if existsIn(custom.scalars, field.type_id) %}        out.set_{{ field.name }}(in.{{ field.name }});
+{% else if t.__kind == "ScopedEnumType" or t.__kind == "UnscopedEnumType" or t.__kind == "EnumType" %}        out.set_{{ field.name }}(static_cast<::{{ replace(at(at(custom.types, field.type_id), "proto"), ".", "::") }}>(in.{{ field.name }}));
+{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}        out.clear_{{ field.name }}();
+        for (const auto& item : in.{{ field.name }})
+            protobuf::toWire(item, *out.add_{{ field.name }}());
+{% else %}        protobuf::toWire(in.{{ field.name }}, *out.mutable_{{ field.name }}());
+{% endif %}{% endif %}{% endfor %}    }
+
+    void Converter<::{{ decl.fq_name }}>::fromWire(const Message& in, ::{{ decl.fq_name }}& out)
+    {
+{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% if t.__kind == "BuiltinType" %}        out.{{ field.name }} = in.{{ field.name }}();
+{% else if existsIn(custom.scalars, field.type_id) %}        out.{{ field.name }} = in.{{ field.name }}();
+{% else if t.__kind == "ScopedEnumType" or t.__kind == "UnscopedEnumType" or t.__kind == "EnumType" %}        out.{{ field.name }} = static_cast<::{{ t.id }}>(in.{{ field.name }}());
+{% else if type_is_specialization(field.type_id, "std::vector") %}        out.{{ field.name }}.clear();
+        out.{{ field.name }}.reserve(static_cast<size_t>(in.{{ field.name }}_size()));
+        for (const auto& item : in.{{ field.name }}())
+            protobuf::fromWire(item, out.{{ field.name }}.emplace_back());
+{% else if type_is_specialization(field.type_id, "std::array") %}        for (size_t i = 0; i < out.{{ field.name }}.size(); ++i)
+        {
+            if (i < static_cast<size_t>(in.{{ field.name }}_size()))
+                protobuf::fromWire(in.{{ field.name }}(static_cast<int>(i)), out.{{ field.name }}[i]);
+            else
+                out.{{ field.name }}[i] = {};
+        }
+{% else %}        protobuf::fromWire(in.{{ field.name }}(), out.{{ field.name }});
+{% endif %}{% endif %}{% endfor %}    }
+
+{% endfor %}} // namespace lux::communication::codec::protobuf

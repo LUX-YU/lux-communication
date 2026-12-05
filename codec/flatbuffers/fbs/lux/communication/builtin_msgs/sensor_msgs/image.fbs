@@ -1,0 +1,13 @@
+// Hand-written: a leaf type the generated messages are built from.
+// (See codec/README.md.)
+namespace lux.communication.builtin_msgs.sensor_msgs.fbs;
+
+table Image {
+    width:int32;
+    height:int32;
+    channels:int32;
+    // bytes per channel element (1 = 8-bit, 2 = 16-bit, 4 = 32-bit float)
+    element_size:int32 = 1;
+    // width x height x channels x element_size bytes, row by row
+    data:[ubyte];
+}

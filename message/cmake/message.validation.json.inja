@@ -1,0 +1,25 @@
+{# Checked before anything is generated for a wire format from a message
+    header (lux-cxx runs validation projections first, and stops with these
+    messages): everything the schema and conversion templates of the formats
+    would otherwise trip over, each said in terms of the struct.
+
+      a struct      is in the namespace its header's directory stands for
+      a field       has a number; has a lower-case name (protobuf spells its
+                    accessors in lower case); has a type the formats know —
+                    bool, float, double, an integer; a scalar of the format
+                    (std::string); a type of the type table; a std::vector or
+                    std::array of a type of the type table that is no enum
+      an enum       starts at 0 (proto3) and lists its values in ascending
+                    order (flatbuffers)
+
+    Of `custom` (the format's data for the set), this uses
+      files    this header -> { namespace }
+      types    C++ type id -> the type of the format it is written as ("enum": true for enums)
+      scalars  the same for what is not a builtin type but a scalar of the format (std::string)
+      signed / unsigned   the builtin integer type ids #}{% set first = true %}{% set file = at(custom.files, logical_path) %}{
+  "diagnostics": [
+{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% set rest = replace(decl.fq_name, file.namespace + "::", "") %}{% if rest == decl.fq_name or replace(rest, "::", "") != rest %}{% if not first %},{% endif %}{% set first = false %}    { "declaration": {{ json_str(decl.fq_name) }}, "message": {{ json_str("is not in the namespace " + file.namespace + ", which the directory of its header below the include root stands for") }} }
+{% endif %}{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% set problem = "" %}{% if not existsIn(annotation_map(field), "id") %}{% set problem = "has no number: mark it LUX_MSG_FIELD(n), or LUX_MSG_SKIP if it is not part of the message" %}{% else if lower(field.name) != field.name %}{% set problem = "has upper-case letters in its name: protobuf spells its accessors in lower case; name fields in lower case" %}{% else if t.__kind == "BuiltinType" %}{% if t.id == "bool" %}{% else if t.id == "float" %}{% else if t.id == "double" %}{% else if existsIn(custom.signed, t.id) %}{% else if existsIn(custom.unsigned, t.id) %}{% else %}{% set problem = "has the type " + t.id + ", which the wire formats have no type for: use bool, float, double or an integer type" %}{% endif %}{% else if existsIn(custom.scalars, field.type_id) %}{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}{% if not existsIn(custom.types, type_argument_type_id(field.type_id, 0)) %}{% set problem = "is a vector or an array of " + type_argument_type_id(field.type_id, 0) + ", which is in no type table of this format" %}{% else if existsIn(at(custom.types, type_argument_type_id(field.type_id, 0)), "enum") %}{% set problem = "is a vector or an array of the enum " + type_argument_type_id(field.type_id, 0) + ": the conversions take enums as single fields only" %}{% endif %}{% else if not existsIn(custom.types, field.type_id) %}{% set problem = "has the type " + field.type_id + ", which is in no type table of this format" %}{% endif %}{% if problem != "" %}{% if not first %},{% endif %}{% set first = false %}    { "declaration": {{ json_str(decl.fq_name) }}, "message": {{ json_str("field '" + field.name + "' " + problem) }} }
+{% endif %}{% endif %}{% endfor %}{% endfor %}{% for decl_index in marked_enum_decls %}{% set decl = decl_from_index(decl_index) %}{% set problem = "" %}{% set previous = 0 %}{% for e in decl.enumerators %}{% if loop.is_first %}{% if e.signed_value != 0 %}{% set problem = "starts at " + e.name + ", which is not 0: proto3 wants an enum's first value to be 0" %}{% endif %}{% else if e.signed_value <= previous and problem == "" %}{% set problem = "lists " + e.name + " after a value that is not smaller: flatbuffers wants an enum's values in ascending order" %}{% endif %}{% set previous = e.signed_value %}{% endfor %}{% if problem != "" %}{% if not first %},{% endif %}{% set first = false %}    { "declaration": {{ json_str(decl.fq_name) }}, "message": {{ json_str(problem) }} }
+{% endif %}{% endfor %}  ]
+}

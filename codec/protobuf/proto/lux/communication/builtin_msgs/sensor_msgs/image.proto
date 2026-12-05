@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package lux.communication.builtin_msgs.sensor_msgs;
+
+message Image {
+    reserved 4; // was `type`, never set or read
+    int32 width        = 1;
+    int32 height       = 2;
+    int32 channels     = 3;
+    bytes data         = 5;
+    // bytes per channel element (1 = 8U, 2 = 16U e.g. Z16 depth, 4 = 32F)
+    int32 element_size = 6;
+}

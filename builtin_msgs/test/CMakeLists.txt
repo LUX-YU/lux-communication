@@ -1,11 +1,13 @@
+# The structs as their own bytes: needs nothing but the structs.
+# (samples.hpp, next to it, is shared with the tests of the wire formats.)
 add_executable(
-	conversion_test
-	conversion_test.cpp
+	native_test
+	native_test.cpp
 )
 
 target_link_libraries(
-	conversion_test
+	native_test
 	PRIVATE
-	builtin_msgs
-	builtin_msgs_protos
+	lux::communication::builtin_msgs
 )
+add_test(NAME native_test COMMAND native_test)

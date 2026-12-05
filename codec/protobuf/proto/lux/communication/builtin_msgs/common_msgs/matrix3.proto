@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package lux.communication.builtin_msgs.common_msgs;
+
+message Matrix3{
+	double x1 = 1;
+	double y1 = 2;
+	double z1 = 3;
+
+	double x2 = 4;
+	double y2 = 5;
+	double z2 = 6;
+
+	double x3 = 7;
+	double y3 = 8;
+	double z3 = 9;
+}

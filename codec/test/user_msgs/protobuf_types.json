@@ -1,0 +1,5 @@
+{
+    "types": {
+        "user_msgs::GridS": { "proto": "user_msgs.Grid", "file": "user_msgs/grid.proto", "header": "user_msgs/grid_pb.hpp" }
+    }
+}

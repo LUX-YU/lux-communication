@@ -1,45 +1,54 @@
 #include <lux/communication/TokenBucket.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <thread>
+
 namespace lux::communication
 {
     TokenBucket::TokenBucket(size_t rate, size_t burst)
-        : rate_(rate), burst_(burst ? burst : rate), tokens_(static_cast<double>(burst_ ? burst_ : rate_)), last_refill_(std::chrono::steady_clock::now())
+        : rate_(rate), burst_(burst ? burst : rate), tokens_(static_cast<double>(burst_)), last_refill_(std::chrono::steady_clock::now())
     {
+    }
+
+    double TokenBucket::needed(size_t bytes) const
+    {
+        // A message larger than the bucket goes once the bucket is full, and
+        // leaves it in debt: the rate holds on average, and nothing waits for
+        // more tokens than the bucket can hold.
+        return std::min(static_cast<double>(bytes), static_cast<double>(burst_));
     }
 
     bool TokenBucket::tryConsume(size_t bytes)
     {
         std::lock_guard lock(mutex_);
         refill();
-        if (tokens_ >= static_cast<double>(bytes))
-        {
-            tokens_ -= static_cast<double>(bytes);
-            return true;
-        }
-        return false;
+        if (tokens_ < needed(bytes))
+            return false;
+        tokens_ -= static_cast<double>(bytes);
+        return true;
     }
 
     void TokenBucket::waitAndConsume(size_t bytes)
     {
         for (;;)
         {
+            std::chrono::microseconds wait;
             {
                 std::lock_guard lock(mutex_);
                 refill();
-                if (tokens_ >= static_cast<double>(bytes))
+                const double need = needed(bytes);
+                if (tokens_ >= need)
                 {
                     tokens_ -= static_cast<double>(bytes);
                     return;
                 }
-                // Compute sleep time outside the lock.
-                double deficit = static_cast<double>(bytes) - tokens_;
-                auto wait_us = static_cast<int64_t>(deficit / static_cast<double>(rate_) * 1e6);
-                if (wait_us < 10)
-                    wait_us = 10;
-                // Unlock before sleeping.
-                // (fall through to sleep below)
-                std::this_thread::sleep_for(std::chrono::microseconds(wait_us));
+                const double seconds = (need - tokens_) / static_cast<double>(rate_);
+                wait = std::chrono::microseconds(static_cast<int64_t>(std::ceil(seconds * 1e6)));
             }
+            // Without the lock: other threads publishing through the same
+            // publisher find out for themselves how long they wait.
+            std::this_thread::sleep_for(std::max(wait, std::chrono::microseconds{10}));
         }
     }
 

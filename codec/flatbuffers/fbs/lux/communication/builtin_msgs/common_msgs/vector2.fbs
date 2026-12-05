@@ -1,0 +1,8 @@
+// Hand-written: a leaf type the generated messages are built from.
+// (See codec/README.md.)
+namespace lux.communication.builtin_msgs.common_msgs.fbs;
+
+struct Vector2 {
+    x:double;
+    y:double;
+}

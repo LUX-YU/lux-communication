@@ -1,71 +1,98 @@
 #include <lux/communication/transport/ShmRingReader.hpp>
-#include <lux/communication/platform/PlatformDefs.hpp>
-#include <lux/communication/transport/FrameHeader.hpp>
-#include <lux/communication/transport/CpuRelax.hpp>
+#include <lux/communication/platform/Process.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
-#include <stdexcept>
 
 namespace lux::communication::transport
 {
-    ShmRingReader::ShmRingReader(const std::string &shm_name)
-        : shm_name_(shm_name)
+    ShmResult<ShmRingReader> ShmRingReader::open(const std::string &shm_name)
     {
-        const std::string platform_name = platform::shmPlatformName(shm_name);
+        
+        ShmRingReader ring;
+        ring.shm_name_ = shm_name;
 
-        // Try to open an existing segment — we don't know the size yet,
-        // so open with a minimal size first to read the header.
-        shm_ = platform::SharedMemorySegment::open(
-            platform_name, sizeof(RingHeader), /*create=*/false);
-        if (!shm_)
-            throw std::runtime_error("ShmRingReader: SHM segment not found: " + shm_name);
+        // How large the ring is, its header says: so all of it is mapped, in
+        // one step.  (Mapping the header first and the whole ring afterwards
+        // would be two opens, and a writer that is letting go of the ring
+        // removes it between them — at the very moment its reader, having
+        // seen the ring closed, looks for the one that replaces it.)
+        ring.shm_ = platform::SharedMemorySegment::openExisting(shm_name);
+        if (!ring.shm_)
+            return shmFailure(ShmError::NotFound);
+        if (ring.shm_->size() < sizeof(RingHeader))
+            return shmFailure(ShmError::InvalidHeader);
 
-        // Read ring parameters from the header.
-        auto *hdr = static_cast<const RingHeader *>(shm_->data());
-        if (hdr->writer.magic != kRingMagic || hdr->writer.version != kRingVersion)
-        {
-            delete shm_;
-            shm_ = nullptr;
-            throw std::runtime_error("ShmRingReader: invalid ring magic/version in: " + shm_name);
-        }
+        // The writer stores the magic last (release), so a ring that is still
+        // being initialised is reported as not ready rather than read
+        // half-built, and one that is ready is seen whole.
+        auto *hdr = static_cast<RingHeader *>(ring.shm_->data());
+        const uint32_t incarnation = hdr->writer.incarnation.load(std::memory_order_acquire);
+        if (hdr->writer.magic.load(std::memory_order_acquire) != kRingMagic || hdr->writer.version != kRingVersion)
+            return shmFailure(ShmError::InvalidHeader);
 
-        slot_count_ = hdr->writer.slot_count;
-        slot_size_ = hdr->writer.slot_size;
+        ring.slot_count_ = hdr->writer.slot_count;
+        ring.slot_size_ = hdr->writer.slot_size;
 
-        // Re-open with full size if the initial mapping was too small.
-        const size_t full_size = ringTotalSize(slot_count_, slot_size_);
-        if (shm_->size() < full_size)
-        {
-            delete shm_;
-            shm_ = platform::SharedMemorySegment::open(
-                platform_name, full_size, /*create=*/false);
-            if (!shm_)
-                throw std::runtime_error("ShmRingReader: failed to re-map full ring: " + shm_name);
-        }
+        // The header is another process's word for the ring's geometry.
+        // Slots are found by it, so it must make sense — a power of two of
+        // them, each with room past its header and 8-aligned for its atomic
+        // state — and fit what is mapped.
+        const uint32_t count = ring.slot_count_, size = ring.slot_size_;
+        if (count == 0 || (count & (count - 1)) != 0 || size <= sizeof(SlotHeader) || size % 8 != 0)
+            return shmFailure(ShmError::InvalidHeader);
+        if (static_cast<uint64_t>(count) * size > ring.shm_->size() ||
+            ring.shm_->size() < ringTotalSize(count, size))
+            return shmFailure(ShmError::SizeMismatch);
 
-        header_ = static_cast<RingHeader *>(shm_->data());
+        ring.header_ = hdr;
+        ring.incarnation_ = incarnation;
 
-        // Record this reader's PID.
-        header_->reader.reader_pid = platform::currentPid();
+        // A second look, now that everything has been read from the header.
+        // Where an object lives as long as anybody has it open, a writer that
+        // makes a ring of this name again finds the old one — which we may
+        // have just mapped — and sets it up anew in place: it raises the
+        // incarnation and takes the magic away first.  What was read
+        // meanwhile is then of a ring that is not ready: the same answer as
+        // for one being created.
+        if (ring.header_->writer.magic.load(std::memory_order_acquire) != kRingMagic ||
+            ring.header_->writer.incarnation.load(std::memory_order_acquire) != incarnation)
+            return shmFailure(ShmError::InvalidHeader);
 
-        waiter_ = std::make_unique<ShmWaiter>(&header_->notify);
+        return ring;
     }
 
-    ShmRingReader::~ShmRingReader()
+    void ShmRingReader::advertiseWake(const std::string &channel_name)
     {
-        waiter_.reset();
+        auto &wake = header_->wake;
+        if (channel_name.size() >= sizeof(wake.name))
+            return; // does not fit: we poll
+        std::memset(wake.name, 0, sizeof(wake.name));
+        std::memcpy(wake.name, channel_name.data(), channel_name.size());
+        wake.generation.fetch_add(1, std::memory_order_seq_cst);
+    }
+
+    bool ShmRingReader::writerWakes() const
+    {
+        const auto &wake = header_->wake;
+        const uint32_t generation = wake.generation.load(std::memory_order_acquire);
+        return generation != 0 && wake.name[0] != '\0' &&
+               wake.refused.load(std::memory_order_acquire) != generation;
+    }
+
+
+ShmRingReader::~ShmRingReader()
+    {
         if (shm_)
         {
-            delete shm_;
-            shm_ = nullptr;
+            shm_.reset();
         }
     }
 
     ShmRingReader::ShmRingReader(ShmRingReader &&other) noexcept
-        : shm_(other.shm_), header_(other.header_), slot_count_(other.slot_count_), slot_size_(other.slot_size_), cached_write_seq_(other.cached_write_seq_), view_held_(other.view_held_), shm_name_(std::move(other.shm_name_)), waiter_(std::move(other.waiter_))
+        : shm_(std::move(other.shm_)), header_(other.header_), slot_count_(other.slot_count_), slot_size_(other.slot_size_), view_held_(other.view_held_), incarnation_(other.incarnation_), shm_name_(std::move(other.shm_name_))
     {
-        other.shm_ = nullptr;
         other.header_ = nullptr;
         other.view_held_ = false;
     }
@@ -74,20 +101,14 @@ namespace lux::communication::transport
     {
         if (this != &other)
         {
-            waiter_.reset();
-            if (shm_)
-                delete shm_;
-
-            shm_ = other.shm_;
+            shm_ = std::move(other.shm_);
             header_ = other.header_;
             slot_count_ = other.slot_count_;
             slot_size_ = other.slot_size_;
-            cached_write_seq_ = other.cached_write_seq_;
             view_held_ = other.view_held_;
+            incarnation_ = other.incarnation_;
             shm_name_ = std::move(other.shm_name_);
-            waiter_ = std::move(other.waiter_);
 
-            other.shm_ = nullptr;
             other.header_ = nullptr;
             other.view_held_ = false;
         }
@@ -95,52 +116,55 @@ namespace lux::communication::transport
     }
 
     ShmRingReader::ReadView
-    ShmRingReader::acquireReadView(std::chrono::microseconds timeout)
+    ShmRingReader::acquireReadView()
     {
+        // One view at a time.  Acquiring again without releasing would hand
+        // out the same slot twice, so it is refused — loudly in debug builds,
+        // because the empty result is otherwise indistinguishable from "no data".
+        assert(!view_held_ && "ShmRingReader: previous ReadView must be released before acquiring another");
         if (view_held_)
-            return {}; // must release previous view first
+            return {};
+
+        // Made again under its name in this object (see RingWriterLine::
+        // incarnation): not ours to read any more; closed() says so.
+        if (header_->writer.incarnation.load(std::memory_order_relaxed) != incarnation_) [[unlikely]]
+            return {};
 
         const uint64_t rseq = header_->reader.read_seq.load(std::memory_order_relaxed);
 
-        // Fast path: check cached write_seq.
-        auto dataReady = [&]() -> bool
-        {
-            cached_write_seq_ = header_->writer.write_seq.load(std::memory_order_acquire);
-            return cached_write_seq_ > rseq;
-        };
+        if (header_->writer.write_seq.load(std::memory_order_acquire) <= rseq)
+            return {}; // nothing there
 
-        if (!dataReady())
-        {
-            if (timeout.count() <= 0)
-                return {}; // non-blocking
-
-            // Adaptive wait.
-            if (!waiter_->wait(dataReady, timeout))
-                return {};
-        }
-
-        // Slot is (at least) Ready; wait for the state bit to confirm.
         const uint32_t idx = static_cast<uint32_t>(rseq & (slot_count_ - 1));
         auto *slot = static_cast<SlotHeader *>(
             const_cast<void *>(slotAt(header_, idx, slot_size_)));
 
-        // Spin until the writer marks the slot as Ready (should be near-instant).
-        while (slot->state.load(std::memory_order_acquire) != static_cast<uint32_t>(SlotState::Ready))
-        {
-            detail::cpuRelax();
-        }
+        // The writer marks the slot Ready before it advances write_seq, so it
+        // is Ready now — unless the other process left it in some state it
+        // never should (it crashed half-way): then nothing is read.
+        if (slot->state.load(std::memory_order_acquire) != static_cast<uint32_t>(SlotState::Ready)) [[unlikely]]
+            return {};
 
         slot->state.store(static_cast<uint32_t>(SlotState::Reading),
                           std::memory_order_relaxed);
         view_held_ = true;
 
-        return ReadView{slotPayload(slot), slot->payload_size};
+        // The size comes from the other process: never hand out more than a slot holds.
+        return ReadView{this, slotPayload(slot),
+                        std::min(slot->payload_size, maxSlotPayload(slot_size_))};
     }
 
-    void ShmRingReader::releaseReadView()
+    void ShmRingReader::releaseView()
     {
-        if (!view_held_)
+        if (!view_held_ || !header_)
             return;
+        if (header_->writer.incarnation.load(std::memory_order_acquire) != incarnation_) [[unlikely]]
+        {
+            // Set up anew while we read: its slots and positions are the new
+            // ring's, and ours to leave alone.
+            view_held_ = false;
+            return;
+        }
 
         const uint64_t rseq = header_->reader.read_seq.load(std::memory_order_relaxed);
         const uint32_t idx = static_cast<uint32_t>(rseq & (slot_count_ - 1));
@@ -155,24 +179,12 @@ namespace lux::communication::transport
         view_held_ = false;
     }
 
-    uint32_t ShmRingReader::read(void *buffer, uint32_t max_size,
-                                 std::chrono::microseconds timeout)
+    bool ShmRingReader::closed() const
     {
-        auto view = acquireReadView(timeout);
-        if (!view.data)
-            return 0;
-
-        const uint32_t copy_size = (view.size <= max_size) ? view.size : max_size;
-        std::memcpy(buffer, view.data, copy_size);
-        releaseReadView();
-        return copy_size;
-    }
-
-    bool ShmRingReader::hasData() const
-    {
-        const uint64_t rseq = header_->reader.read_seq.load(std::memory_order_relaxed);
-        const uint64_t wseq = header_->writer.write_seq.load(std::memory_order_acquire);
-        return wseq > rseq;
+        // Closed by its writer, or replaced in this very object by a ring
+        // made again under its name: either way this one is over.
+        return header_->writer.closed.load(std::memory_order_acquire) != 0 ||
+               header_->writer.incarnation.load(std::memory_order_acquire) != incarnation_;
     }
 
 } // namespace lux::communication::transport

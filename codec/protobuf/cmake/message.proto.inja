@@ -1,0 +1,37 @@
+{# One .proto file per message header.
+
+    Data besides the reflection of the header: `custom`, written by
+    lux_target_add_protobuf_messages —
+      files    this header (by its logical path) -> { header, package, proto: this file's own path, as others import it }
+      types    C++ type id -> { proto: full message name, file: where it is defined }
+      scalars  C++ type id -> proto scalar type, for what is not a builtin type (std::string)
+      signed / unsigned   the builtin integer type ids, by signedness
+
+    A file is imported once, however many fields use it: `seen` collects the
+    ones already written, between bars. #}{% set file = at(custom.files, logical_path) %}// Generated from {{ file.header }} when the project was built
+// (lux_target_add_protobuf_messages).  Do not edit: change the struct.
+syntax = "proto3";
+
+package {{ file.package }};
+
+{% set seen = "|" %}{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% set needs = "" %}{% if t.__kind == "BuiltinType" %}{% else if existsIn(custom.scalars, field.type_id) %}{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}{% set needs = at(at(custom.types, type_argument_type_id(field.type_id, 0)), "file") %}{% else %}{% set needs = at(at(custom.types, field.type_id), "file") %}{% endif %}{% if needs != "" and needs != file.proto and replace(seen, "|" + needs + "|", "|") == seen %}import "{{ needs }}";
+{% set seen = seen + needs + "|" %}{% endif %}{% endif %}{% endfor %}{% endfor %}
+{% for decl_index in marked_enum_decls %}{% set decl = decl_from_index(decl_index) %}{% if not existsIn(annotation_map(decl), "in") %}// {{ decl.fq_name }}
+enum {{ annotation_get(decl, "name") }} {
+{% for e in decl.enumerators %}    {{ e.name }} = {{ e.signed_value }};
+{% endfor %}}
+
+{% endif %}{% endfor %}{% for decl_index in marked_record_decls %}{% set decl = decl_from_index(decl_index) %}{% set message = annotation_get(decl, "name") %}// {{ decl.fq_name }}
+message {{ message }} {
+{% for enum_index in marked_enum_decls %}{% set enum = decl_from_index(enum_index) %}{% if annotation_get_or(enum, "in", "") == message %}    // {{ enum.fq_name }}
+    enum {{ annotation_get(enum, "name") }} {
+{% for e in enum.enumerators %}        {{ e.name }} = {{ e.signed_value }};
+{% endfor %}    }
+
+{% endif %}{% endfor %}{% for field_id in decl.field_decls %}{% set field = decl_from_id(field_id) %}{% if not annotation_has(field, "skip") %}{% set t = type_from_id(field.type_id) %}{% if t.__kind == "BuiltinType" %}    {% if t.id == "bool" %}bool{% else if t.id == "float" %}float{% else if t.id == "double" %}double{% else if existsIn(custom.unsigned, t.id) %}{% if t.size == 8 %}uint64{% else %}uint32{% endif %}{% else if existsIn(custom.signed, t.id) %}{% if t.size == 8 %}int64{% else %}int32{% endif %}{% else %}UNSUPPORTED_BUILTIN_TYPE{% endif %} {{ field.name }} = {{ annotation_get(field, "id") }};
+{% else if existsIn(custom.scalars, field.type_id) %}    {{ at(custom.scalars, field.type_id) }} {{ field.name }} = {{ annotation_get(field, "id") }};
+{% else if type_is_specialization(field.type_id, "std::vector") or type_is_specialization(field.type_id, "std::array") %}    repeated {{ at(at(custom.types, type_argument_type_id(field.type_id, 0)), "proto") }} {{ field.name }} = {{ annotation_get(field, "id") }};
+{% else %}    {{ at(at(custom.types, field.type_id), "proto") }} {{ field.name }} = {{ annotation_get(field, "id") }};
+{% endif %}{% endif %}{% endfor %}}
+
+{% endfor %}
