@@ -93,4 +93,12 @@ namespace lux::communication::builtin_msgs::sensor_msgs
 	{
 		return 1;
 	}
+
+	/// lux_deserialize sets the whole image (shape and pixels) and keeps the
+	/// pixel buffer when the shape is the same: a receiver may read the next
+	/// image into one it is done with.
+	constexpr bool lux_deserialize_reuses(const ImageS*) noexcept
+	{
+		return true;
+	}
 }

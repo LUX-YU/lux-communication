@@ -57,8 +57,13 @@ namespace lux::communication::discovery
         own.slot = registry->announce(own.endpoint);
         if (own.slot >= 0)
             own.unregistered.rearm();
-        else if (own.unregistered.first())
-            communication::detail::report(DiagnosticCode::RegistryFull, {{}, own.endpoint.topic_name});
+        else
+        {
+            uint64_t again = 0;
+            if (own.unregistered.first(again))
+                communication::detail::report(DiagnosticCode::RegistryFull, {{}, own.endpoint.topic_name},
+                                              communication::detail::WarnOnce::since(again));
+        }
     }
 
     void DiscoveryService::Impl::refreshRegistrations()

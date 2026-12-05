@@ -396,17 +396,30 @@ namespace lux::communication
     SubscriberBase* ExecutorCore::waitOneReady(std::chrono::microseconds timeout)
     {
         // A while in user space first: work that comes soon is taken without
-        // the cost of going to sleep and being woken.
-        for (uint32_t i = 0; i < kSpinIterations; ++i)
+        // the cost of going to sleep and being woken.  How long adapts (spin_).
+        const uint32_t spins = spin_.load(std::memory_order_relaxed);
+        for (uint32_t i = 0; i < spins; ++i)
         {
             if (doorbell_.tryWait())
+            {
+                if (spins < kSpinIterations)
+                    spin_.store(std::min(spins * 2, kSpinIterations), std::memory_order_relaxed);
                 return takeReady();
+            }
             detail::cpuRelax();
         }
+        if (spins > 0)
+            spin_.store(spins / 2, std::memory_order_relaxed);
+
+        const auto slept_from = std::chrono::steady_clock::now();
         if (timeout.count() < 0)
             doorbell_.wait();
         else if (!doorbell_.wait(timeout.count()))
             return nullptr;
+        // Woken soon after: work is coming faster than sleeping pays.
+        if (std::chrono::steady_clock::now() - slept_from < kShortSleep &&
+            spin_.load(std::memory_order_relaxed) < kFirstSpin)
+            spin_.store(kFirstSpin, std::memory_order_relaxed);
         return takeReady();
     }
 

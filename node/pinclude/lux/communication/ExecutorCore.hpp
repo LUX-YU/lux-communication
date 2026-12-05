@@ -421,9 +421,18 @@ namespace lux::communication
         moodycamel::LightweightSemaphore doorbell_{0, /*maxSpins=*/0}; // waitOneReady() spins itself
 
         /// How long a thread looks for work in user space before it sleeps:
-        /// 4096 cpuRelax() — some 160 µs on recent x86 (_mm_pause ~40 ns), less
-        /// elsewhere.
+        /// at most 4096 cpuRelax() — some 160 µs on recent x86 (_mm_pause
+        /// ~40 ns), less elsewhere.  How long it actually looks adapts
+        /// (spin_): doubled when looking found work, halved when it did not,
+        /// and started again (kFirstSpin) when a thread is woken soon after
+        /// it went to sleep — so that work arriving faster than a sleep and a
+        /// wake-up is taken without them, and work arriving seldom (a 1 kHz
+        /// timer) is not waited for in vain each time.
         static constexpr uint32_t kSpinIterations = 4096;
+        static constexpr uint32_t kFirstSpin = 512;
+        /// A sleep this short means looking a while longer would have found the work.
+        static constexpr std::chrono::microseconds kShortSleep{100};
+        std::atomic<uint32_t> spin_{kSpinIterations}; ///< shared by the threads running the executor; a hint
 
         /// The next subscriber with messages, if there is one.  Never waits.
         bool tryTakeReady(SubscriberBase*& sub)

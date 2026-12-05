@@ -116,7 +116,10 @@ namespace lux::communication::codec
         /// measure() returned.  False when the message cannot be written.
         bool (*write)(const void* msg, void* dst, size_t size) = nullptr;
 
-        /// Fill @p msg (a default-constructed object) from @p size bytes.
+        /// Fill @p msg (a default-constructed object — or, for the Native and
+        /// Custom formats of a type whose reading sets the whole of a used
+        /// object, message::native::ReadsIntoUsed, one that held another
+        /// message) from @p size bytes.
         /// The bytes come from another process or machine: nothing in them
         /// is to be trusted, and nothing outside them read.  False when they
         /// are not a message.

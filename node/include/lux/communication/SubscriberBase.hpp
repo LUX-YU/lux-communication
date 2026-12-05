@@ -148,7 +148,17 @@ namespace lux::communication
         static void giveBackSeq(ExecutorCore& numbered_by, uint64_t seq);
 
         /// A message was queued: have the executor take it.
-        void notifyReady();
+        void notifyReady()
+        {
+            // Order the caller's queue push before the flag test (pairs with
+            // the fence in clearReady()).  Already set, as it is while the
+            // executor has yet to come round: nothing to claim — see
+            // CallbackGroup::Impl::notify().
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (ready_flag_.test(std::memory_order_relaxed))
+                return;
+            claimReady();
+        }
 
         /// Clear the ready flag before the caller re-checks its queue.
         /// Pairs with the fence in CallbackGroup::notify (store-buffer
@@ -175,6 +185,10 @@ namespace lux::communication
 
     private:
         struct Remote; // discovery, and its place in the node's inbox for the topic
+
+        /// notifyReady() found the flag clear: claim it and queue this
+        /// subscriber on the executor.
+        void claimReady();
 
         void pin() { pins_.fetch_add(1, std::memory_order_acq_rel); }
         void unpin();

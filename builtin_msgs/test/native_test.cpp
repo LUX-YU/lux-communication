@@ -74,6 +74,25 @@ namespace
     static_assert(!native::Bitwise<Eigen::VectorXd> && !native::Bitwise<Eigen::MatrixXd>);
     static_assert(!native::Bitwise<std::string> && !native::Bitwise<std::vector<double>>);
 
+    // Reading sets the whole of a used value: a receiver may read into one
+    // again (and keep its buffers).
+    static_assert(native::ReadsIntoUsed<sm::ImageS>, "an image says so (lux_deserialize_reuses)");
+    static_assert(native::ReadsIntoUsed<sm::ImageStampedS> && native::ReadsIntoUsed<sm::ImageGroupStampedS> &&
+                  native::ReadsIntoUsed<sm::ImagePairStampedS>);
+    static_assert(native::ReadsIntoUsed<gm::PoseStampedS> && native::ReadsIntoUsed<sm::ImuStampedS>);
+    static_assert(native::ReadsIntoUsed<std::vector<std::string>> && native::ReadsIntoUsed<Eigen::MatrixXd>);
+
+    // A type that writes itself and does not say so is read into a fresh value.
+    struct SaysNothing
+    {
+        int value = 0;
+    };
+    size_t lux_serialized_size(const SaysNothing&) { return sizeof(int); }
+    size_t lux_serialize(const SaysNothing& m, void* dst, size_t) { std::memcpy(dst, &m.value, sizeof(int)); return sizeof(int); }
+    bool   lux_deserialize(SaysNothing& m, const void* src, size_t) { std::memcpy(&m.value, src, sizeof(int)); return true; }
+    static_assert(lux::communication::message::OwnBytes<SaysNothing> && !native::ReadsIntoUsed<SaysNothing>);
+    static_assert(!native::ReadsIntoUsed<std::vector<SaysNothing>>);
+
 } // namespace
 
 // ── A struct with every kind of dynamic member, described by hand ──
@@ -338,6 +357,22 @@ int main()
     roundTrip<sm::ImageGroupStampedS>("ImageGroupStamped (no images)", {sampleTimestamp(), {}});
     roundTrip("ImagePairStamped", sampleImagePair());
     roundTrip("Everything", sampleEverything());
+
+    // Read over a message of the same shapes: the pixel buffers are kept.
+    {
+        sm::ImageGroupStampedS group = sampleImageGroup();
+        sm::ImageGroupStampedS next;
+        next.timestamp = sampleTimestamp();
+        next.images.push_back(sampleImage(11));
+        next.images.push_back(sampleImage(21, 2));
+        const void* first = group.images[0].data();
+        const void* second = group.images[1].data();
+        const auto bytes = written(next);
+        check(readInto(group, bytes.data(), bytes.size()) && same(group, next),
+              "ImageGroupStamped read over another: the new content");
+        check(group.images[0].data() == first && group.images[1].data() == second,
+              "ImageGroupStamped read over one of the same shapes: the pixel buffers are kept");
+    }
 
     // A member that is no field of the message travels all the same when
     // the struct is copied as it lies.

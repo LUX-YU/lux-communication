@@ -139,6 +139,10 @@ namespace lux::communication::message::native
     ///     static void   get(Reader&, T&);   // from bytes that are not trusted
     ///     static constexpr size_t least();          // the fewest bytes a value takes
     ///
+    /// and, if get() sets the whole of a value that held another before:
+    ///
+    ///     static constexpr bool reads_into_used = true;
+    ///
     /// Every translation unit that writes a struct with such a member must
     /// see the specialization.
     template <typename T>
@@ -369,6 +373,42 @@ namespace lux::communication::message::native
                 return sizeof(uint64_t); // writes itself: its length
         }
 
+        /// Whether get() sets the whole of a value that held another message
+        /// before (as a fresh one would be set): what lets a value be read
+        /// into again instead of made anew, its buffers kept.  Every member
+        /// must; a type of another library or one that writes itself says so
+        /// itself (Leaf<T>::reads_into_used, lux_deserialize_reuses()).
+        template <typename T>
+        constexpr bool readsIntoUsed();
+
+        template <typename... F>
+        constexpr bool allReadIntoUsed(const Fields<F...>*)
+        {
+            return (true && ... && readsIntoUsed<F>());
+        }
+
+        template <typename T>
+        constexpr bool readsIntoUsed()
+        {
+            if constexpr (Bitwise<T>)
+                return true;
+            else if constexpr (Described<T>)
+                return allReadIntoUsed(static_cast<const decltype(lux_field_types(static_cast<const T*>(nullptr)))*>(nullptr));
+            else if constexpr (IsVector<T>::value || IsArray<T>::value)
+                return readsIntoUsed<typename T::value_type>();
+            else if constexpr (std::same_as<T, std::string>)
+                return true;
+            else if constexpr (HasLeaf<T>)
+            {
+                if constexpr (requires { { Leaf<T>::reads_into_used } -> std::convertible_to<bool>; })
+                    return Leaf<T>::reads_into_used;
+                else
+                    return false;
+            }
+            else
+                return message::DeserializesIntoUsed<T>;
+        }
+
         template <typename T>
         void get(Reader& r, T& value)
         {
@@ -400,10 +440,25 @@ namespace lux::communication::message::native
                     constexpr size_t least = leastSize<Item>() > 0 ? leastSize<Item>() : 1;
                     if (!r.ok || n > r.left() / least)
                         return r.fail();
-                    value.clear();
-                    value.reserve(static_cast<size_t>(n));
-                    for (uint64_t i = 0; i < n && r.ok; ++i)
-                        get(r, value.emplace_back());
+                    if constexpr (readsIntoUsed<Item>())
+                    {
+                        // Read into the items already there: an image keeps
+                        // its pixel buffer when its shape is the same.
+                        value.resize(static_cast<size_t>(n));
+                        for (auto& item : value)
+                        {
+                            if (!r.ok)
+                                break;
+                            get(r, item);
+                        }
+                    }
+                    else
+                    {
+                        value.clear();
+                        value.reserve(static_cast<size_t>(n));
+                        for (uint64_t i = 0; i < n && r.ok; ++i)
+                            get(r, value.emplace_back());
+                    }
                 }
             }
             else if constexpr (IsArray<T>::value)
@@ -552,6 +607,14 @@ namespace lux::communication::message::native
         detail::get(r, msg);
         return r.ok && r.at == r.end;
     }
+
+    /// read() sets the whole of a @p T that held another message before, as
+    /// it would a fresh one — a receiver may read into a used value and keep
+    /// its buffers (an image's pixels, a vector's capacity).  True for
+    /// numbers, enums, strings, vectors and arrays of such, described
+    /// structs of such; a Leaf or a type that writes itself says so itself.
+    template <typename T>
+    concept ReadsIntoUsed = detail::readsIntoUsed<T>();
 } // namespace lux::communication::message::native
 
 /// The functions the communication library looks for, for the described

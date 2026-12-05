@@ -22,10 +22,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -37,8 +39,13 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <psapi.h>
 #else
 #include <sys/resource.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <fstream>
+#include <sstream>
 #endif
 
 #include <lux/communication/Node.hpp>
@@ -105,6 +112,76 @@ namespace
         return ms(usage.ru_utime) + ms(usage.ru_stime);
 #endif
     }
+
+    /// Page faults this process has taken so far (a fresh buffer for a large
+    /// message takes one per page it touches).
+    uint64_t processPageFaults()
+    {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS c{};
+        GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c);
+        return c.PageFaultCount;
+#else
+        rusage usage{};
+        getrusage(RUSAGE_SELF, &usage);
+        return static_cast<uint64_t>(usage.ru_minflt + usage.ru_majflt);
+#endif
+    }
+
+#ifndef _WIN32
+    /// Linux, with LUX_BENCH_THREADS set: CPU time per thread of this process
+    /// (utime + stime in clock ticks), to see which thread spends it.
+    std::map<int, long> threadTicks()
+    {
+        std::map<int, long> out;
+        if (!std::getenv("LUX_BENCH_THREADS"))
+            return out;
+        DIR* dir = opendir("/proc/self/task");
+        if (!dir)
+            return out;
+        while (dirent* e = readdir(dir))
+        {
+            const int tid = std::atoi(e->d_name);
+            if (tid <= 0)
+                continue;
+            std::ifstream f("/proc/self/task/" + std::string(e->d_name) + "/stat");
+            std::string line;
+            std::getline(f, line);
+            const auto close = line.rfind(')');
+            if (close == std::string::npos)
+                continue;
+            std::istringstream rest(line.substr(close + 2));
+            std::string field;
+            long utime = 0, stime = 0;
+            for (int i = 3; i <= 15 && rest >> field; ++i)
+            {
+                if (i == 14) utime = std::atol(field.c_str());
+                if (i == 15) stime = std::atol(field.c_str());
+            }
+            out[tid] = utime + stime;
+        }
+        closedir(dir);
+        return out;
+    }
+
+    void printThreadTicks(const std::map<int, long>& before, const std::map<int, long>& after, int messages)
+    {
+        if (after.empty())
+            return;
+        const double us_per_tick = 1e6 / static_cast<double>(sysconf(_SC_CLK_TCK));
+        for (const auto& [tid, ticks] : after)
+        {
+            const auto it = before.find(tid);
+            const long used = ticks - (it == before.end() ? 0 : it->second);
+            if (used > 0)
+                std::printf("      thread %d%s: %.1f us of CPU per message\n", tid, tid == getpid() ? " (main)" : "",
+                            used * us_per_tick / messages);
+        }
+    }
+#else
+    std::map<int, long> threadTicks() { return {}; }
+    void printThreadTicks(const std::map<int, long>&, const std::map<int, long>&, int) {}
+#endif
 
     // ── Publisher process ───────────────────────────────────────────────────
 
@@ -268,8 +345,12 @@ namespace
         listener.spin();
         processCpuMs(); // calibrates on first use
         const double cpu_before = processCpuMs();
+        const uint64_t faults_before = processPageFaults();
+        const auto ticks_before = threadTicks();
         runChild(exe, role, topic, count);
         const double cpu_ms = processCpuMs() - cpu_before;
+        const uint64_t faults = processPageFaults() - faults_before;
+        const auto ticks_after = threadTicks();
 
         const int n = got.load() / subscribers; // each
         if (n < 2)
@@ -279,9 +360,10 @@ namespace
         }
         const double seconds = static_cast<double>(last_ns.load() - first_ns.load()) / 1e9;
         const double rate = (n - 1) / seconds;
-        std::printf("  %-34s x%d%s: %d of %d arrived (each)   %.0f msg/s   %.1f MB/s   %.2f us of CPU per message\n",
+        std::printf("  %-34s x%d%s: %d of %d arrived (each)   %.0f msg/s   %.1f MB/s   %.2f us of CPU, %.1f page faults per message\n",
                     label, subscribers, node_each ? " in as many nodes" : "", n, count, rate,
-                    rate * bytes_per_msg / (1024.0 * 1024.0), 1000.0 * cpu_ms / n);
+                    rate * bytes_per_msg / (1024.0 * 1024.0), 1000.0 * cpu_ms / n, static_cast<double>(faults) / n);
+        printThreadTicks(ticks_before, ticks_after, n);
         subs.clear();
         for (auto& node : nodes)
             node->stop();
@@ -314,16 +396,25 @@ int main(int argc, char** argv)
     if (argc == 4)
         return childMain(argv[1], argv[2], std::atoi(argv[3]));
 
+    // `shm_benchmark_test <case>`: only one of them, for a profiler.  Cases:
+    // latency, small1, big1, small8, big8, smallnodes, bignodes, idle.
     const std::string exe = argv[0];
+    const std::string only = argc == 2 ? argv[1] : "";
+    const auto want = [&](const char* name) { return only.empty() || only == name; };
     std::printf("Between two processes of one machine (shared memory)\n");
-    benchLatency(exe);
-    for (const auto& [subscribers, node_each] : {std::pair{1, false}, std::pair{8, false}, std::pair{8, true}})
+    if (want("latency"))
+        benchLatency(exe);
+    for (const auto& [subscribers, node_each, suffix] :
+         {std::tuple{1, false, "1"}, std::tuple{8, false, "8"}, std::tuple{8, true, "nodes"}})
     {
-        benchThroughput<Small>(exe, "flood", "bench/small", 500000, "64-byte messages, as fast as they go",
-                               sizeof(Small), subscribers, node_each);
-        benchThroughput<Big>(exe, "big", "bench/big", 1000, "1 MB messages, as fast as they go", sizeof(Big),
-                             subscribers, node_each);
+        if (want((std::string("small") + suffix).c_str()))
+            benchThroughput<Small>(exe, "flood", "bench/small", 500000, "64-byte messages, as fast as they go",
+                                   sizeof(Small), subscribers, node_each);
+        if (want((std::string("big") + suffix).c_str()))
+            benchThroughput<Big>(exe, "big", "bench/big", 1000, "1 MB messages, as fast as they go", sizeof(Big),
+                                 subscribers, node_each);
     }
-    benchIdle();
+    if (want("idle"))
+        benchIdle();
     return 0;
 }

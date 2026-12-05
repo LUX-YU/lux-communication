@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <iomanip>
 #include <thread>
@@ -353,14 +354,37 @@ int main(int argc, char** argv)
 {
     const int N = 5'000'000;  // 5M messages per benchmark
 
-    // `executor_benchmark_test seq [runs]`: only the SeqOrdered case, for a
-    // profiler or for comparing two builds.
-    if (argc > 1 && std::string(argv[1]) == "seq")
+    // `executor_benchmark_test <case> [runs]`: only one case, for a profiler
+    // or for comparing two builds.  Cases: st, stsome, mt, mtre, seq, time,
+    // fanout<subs>, mpub<pubs>.
+    if (argc > 1)
     {
+        const std::string which = argv[1];
         const int runs = argc > 2 ? std::max(1, std::atoi(argv[2])) : 5;
-        g_seq_stats = true;
+        std::function<BenchResult()> one;
+        if (which == "st") one = [&] { return benchSingleThreadedSpin(N); };
+        else if (which == "stsome") one = [&] { return benchSingleThreadedSpinSome(N); };
+        else if (which == "mt") one = [&] { return benchMultiThreadedSpin(N, 4); };
+        else if (which == "mtre") one = [&] { return benchMultiThreadedReentrant(N, 4, 4); };
+        else if (which == "seq") { g_seq_stats = true; one = [&] { return benchSeqOrdered(N); }; }
+        else if (which == "time") one = [&] { return benchTimeOrdered(N); };
+        else if (which.rfind("fanout", 0) == 0)
+        {
+            const int subs = std::max(1, std::atoi(which.c_str() + 6));
+            one = [&, subs] { return benchFanOut(std::max(N / subs, 500000), subs); };
+        }
+        else if (which.rfind("mpub", 0) == 0)
+        {
+            const int pubs = std::max(1, std::atoi(which.c_str() + 4));
+            one = [&, pubs] { return benchMultiPublisher(N / pubs, pubs); };
+        }
+        else
+        {
+            std::cerr << "unknown case " << which << "\n";
+            return 2;
+        }
         for (int i = 0; i < runs; ++i)
-            printResult(benchSeqOrdered(N));
+            printResult(one());
         return 0;
     }
 

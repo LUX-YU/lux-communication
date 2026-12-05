@@ -463,8 +463,9 @@ namespace lux::communication::detail
             }
             else if (state == State::Failed)
             {
-                if (link.connect_failed.first())
-                    report(DiagnosticCode::ConnectFailed, about(), link.hostname);
+                uint64_t again = 0;
+                if (link.connect_failed.first(again))
+                    report(DiagnosticCode::ConnectFailed, about(), link.hostname + WarnOnce::since(again));
                 link.retry_at = now + link.retry_after;
                 next = std::min(next, duration_cast<microseconds>(link.retry_after));
                 link.retry_after = std::min(link.retry_after * 2, kLongestRetry);

@@ -23,7 +23,10 @@
 #include <vector>
 
 #include <lux/communication/MessageTraits.hpp>
+#include <lux/communication/codec/Codec.hpp>
 #include <lux/communication/detail/FramePool.hpp>
+#include <lux/communication/detail/MessageCache.hpp>
+#include <lux/communication/message/native.hpp>
 #include <lux/communication/detail/Queue.hpp>
 #include <lux/communication/SubscriberBase.hpp>
 #include <lux/communication/SubscriberOptions.hpp>
@@ -75,13 +78,25 @@ namespace lux::communication
         /// A message waiting for the executor: the message itself, or (from
         /// another process) its bytes, read into it by whoever takes it —
         /// see detail/FramePool.hpp.
-        struct Item
+        struct ItemCore
         {
             uint64_t seq = 0;          ///< its place in the executor's delivery order; 0 = none yet
             uint64_t queued_ns = 0; ///< when it was queued, for its lifespan (0 when it has none)
             detail::stored_msg_t<T> msg{};
+        };
+        struct ItemWithBytes : ItemCore
+        {
             detail::FrameRef bytes;    ///< set: msg is still to be read from these
         };
+        /// Whether a message of this type can be queued as its bytes (see
+        /// readsLate()); one that cannot has no room for them in the queue.
+        static constexpr bool kQueuesBytes = !SmallValueMessage<T> && std::default_initializable<T>;
+        using Item = std::conditional_t<kQueuesBytes, ItemWithBytes, ItemCore>;
+        static void dropBytes(Item& item) noexcept
+        {
+            if constexpr (kQueuesBytes)
+                item.bytes.reset();
+        }
 
         /// Queue one message for the executor.  Every path ends here: the
         /// same-process Publisher calls it directly, SHM and network frames
@@ -99,7 +114,7 @@ namespace lux::communication
         /// no content filter has to see it before it is queued.
         bool readsLate(size_t size) const
         {
-            if constexpr (SmallValueMessage<T> || !std::default_initializable<T>)
+            if constexpr (!kQueuesBytes)
                 return false;
             else
                 return !content_filter_ && size <= detail::FramePool::kMaxFrame;
@@ -158,6 +173,26 @@ namespace lux::communication
         // From options(), read on every message.
         const uint64_t lifespan_ns_; ///< 0 = messages do not expire
         const size_t   keep_last_;   ///< 0 = keep all
+
+        /// Whether a message read with @p codec may be read into an object
+        /// that held another (see detail/MessageCache.hpp): its own bytes,
+        /// and a type whose reading sets the whole object.
+        static bool readsIntoUsed(const codec::Codec& codec) noexcept
+        {
+            const codec::Format format = codec.id.format();
+            if constexpr (std::is_trivially_copyable_v<T>)
+            {
+                if (format == codec::Format::Native)
+                    return true; // one memcpy of the whole object
+            }
+            if constexpr (message::native::ReadsIntoUsed<T>)
+                return format == codec::Format::Native || format == codec::Format::Custom;
+            return false;
+        }
+
+        /// The objects messages from other processes were read into, kept to
+        /// be read into again (made on the IO thread when first needed).
+        std::shared_ptr<detail::MessageCache<T>> cache_;
     };
 }
 
@@ -279,19 +314,22 @@ namespace lux::communication
 
             // Kept as its bytes, to be read by the thread that takes it —
             // when none of them has to see the message before it is queued.
-            bool late = true;
-            for (size_t i = 0; i < n && late; ++i)
-                late = member(i)->readsLate(size);
-            if (late)
+            if constexpr (kQueuesBytes)
             {
-                detail::FrameRef frame = frames.take(bytes, size, codec.read);
-                for (size_t i = 0; i < n; ++i)
+                bool late = true;
+                for (size_t i = 0; i < n && late; ++i)
+                    late = member(i)->readsLate(size);
+                if (late)
                 {
-                    Item item;
-                    item.bytes = i + 1 < n ? frame.share() : std::move(frame);
-                    member(i)->queue(std::move(item));
+                    detail::FrameRef frame = frames.take(bytes, size, codec.read);
+                    for (size_t i = 0; i < n; ++i)
+                    {
+                        Item item;
+                        item.bytes = i + 1 < n ? frame.share() : std::move(frame);
+                        member(i)->queue(std::move(item));
+                    }
+                    return;
                 }
-                return;
             }
 
             // Read once, straight into the form the queues store: a value for
@@ -305,7 +343,18 @@ namespace lux::communication
             }
             else
             {
-                msg = std::make_shared<T>();
+                // Into one read into before, when the encoding sets all of
+                // it: its memory and buffers are kept (MessageCache.hpp).
+                if (readsIntoUsed(codec))
+                {
+                    if (!cache_)
+                        cache_ = std::make_shared<detail::MessageCache<T>>();
+                    msg = cache_->take();
+                }
+                else
+                {
+                    msg = std::make_shared<T>();
+                }
                 raw = msg.get();
             }
             if (!codec.read(raw, bytes, size))
@@ -326,7 +375,7 @@ namespace lux::communication
     template <typename T>
     bool Subscriber<T>::read(Item& item)
     {
-        if constexpr (!SmallValueMessage<T> && std::default_initializable<T>)
+        if constexpr (kQueuesBytes)
         {
             if (item.bytes)
             {
@@ -379,7 +428,7 @@ namespace lux::communication
             if (expired(item) || !read(item))
             {
                 giveBackSeq(item.seq);
-                item.bytes.reset();
+                dropBytes(item);
                 continue;
             }
             if constexpr (SmallValueMessage<T>)
@@ -427,7 +476,7 @@ namespace lux::communication
                 {
                     giveBackSeq(item.seq);
                     item.msg = {};
-                    item.bytes.reset();
+                    dropBytes(item);
                     continue;
                 }
 

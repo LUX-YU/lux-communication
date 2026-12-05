@@ -136,11 +136,18 @@ namespace my::msgs                               // 必须与目录 my/msgs 对�
 | `uint64_t lux_native_fingerprint(const T*)` | "我的字节就是消息"：按内存原样拷贝，指纹相同才交换。指纹要随一切改变字节含义的东西而变 |
 | `size_t lux_serialized_size(const T&)`<br>`size_t lux_serialize(const T&, void* buf, size_t max)`<br>`bool lux_deserialize(T&, const void* buf, size_t len)` | "我自己写"：类型自己的编码。`lux_serialize` 返回写入的字节数，失败返回 0；`lux_deserialize` 字节不是一条消息时返回 `false` |
 | `uint64_t lux_serialize_fingerprint(const T*)`（可选） | 两个构建写出的字节可能互不相认时用来区分 |
+| `constexpr bool lux_deserialize_reuses(const T*)`（可选，返回 `true`） | `lux_deserialize` 会完整覆盖一个装过别的消息的对象（并保留能保留的缓冲）：接收方可以把下一条消息读进用过的对象。内置 `ImageS` 声明了它 |
 | `std::string_view lux_message_name(const T*)` | 消息的名字（`node` 的 `TypeIdentity.hpp` 用） |
 
 标注过的结构体由生成的 `.meta.h` 得到其中一组；不是消息结构体的类型（内置的 `ImageS`）可以手写，结构体自带的编码会用它们。
 别的库的类型作为成员：特化 `message::native::Leaf<T>`，例子是 `native_eigen.hpp`。特化里用到的
 `native::Writer`（写入）、`native::Reader`（读外来的字节，不可信）、`native::Hasher`（布局指纹）都在 `native.hpp` 里公开。
+
+**读进用过的对象（`native::ReadsIntoUsed<T>`）。** 编译期判断：`native::read()` 是否会像对新对象一样完整设置一个装过别的消息的对象。
+数字、枚举、`std::string`、由这些组成的 `std::vector` / `std::array` 和描述过的结构体都是；`Leaf<T>` 要自己声明
+`static constexpr bool reads_into_used = true;`（Eigen 的已声明），自己写字节的类型要声明 `lux_deserialize_reuses`。
+满足时，`node` 把来自其它进程的大消息读进订阅者留下的旧对象，`std::vector` 的元素也原地读入（图像保留像素缓冲）；
+不满足时一律读进新对象，与以前相同。
 
 ---
 

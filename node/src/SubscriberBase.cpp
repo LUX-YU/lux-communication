@@ -126,7 +126,7 @@ namespace lux::communication
             numbered_by.skipSeq(seq);
     }
 
-    void SubscriberBase::notifyReady() { CallbackGroup::Impl::notify(*callback_group_, this); }
+    void SubscriberBase::claimReady() { CallbackGroup::Impl::notify(*callback_group_, this); }
 
     void SubscriberBase::unpin()
     {

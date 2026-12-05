@@ -50,6 +50,16 @@ namespace lux::communication::message
         { lux_deserialize(m, src, n) } -> std::same_as<bool>;
     };
 
+    /// ... and says its lux_deserialize sets the whole of a value that held
+    /// another message before (lux_deserialize_reuses), so that a receiver
+    /// may read into a used value and keep its buffers:
+    ///
+    ///     constexpr bool lux_deserialize_reuses(const MyType*) { return true; }
+    template <typename T>
+    concept DeserializesIntoUsed = OwnBytes<T> && requires {
+        { lux_deserialize_reuses(static_cast<const T*>(nullptr)) } -> std::convertible_to<bool>;
+    } && lux_deserialize_reuses(static_cast<const T*>(nullptr));
+
     /// ... and says which build of it wrote the bytes (lux_serialize_fingerprint).
     template <typename T>
     concept HasOwnFingerprint = requires {

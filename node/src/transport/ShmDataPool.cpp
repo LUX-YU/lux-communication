@@ -2,6 +2,9 @@
 #include <lux/communication/platform/Process.hpp>
 
 #include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <iterator>
 #include <new>
 #include <utility>
 
@@ -99,7 +102,9 @@ namespace lux::communication::transport
           header_(std::exchange(other.header_, nullptr)),
           base_(std::exchange(other.base_, nullptr)),
           shm_name_(std::move(other.shm_name_)),
-          is_creator_(other.is_creator_)
+          is_creator_(other.is_creator_),
+          free_by_offset_(std::move(other.free_by_offset_)),
+          free_by_size_(std::move(other.free_by_size_))
     {
     }
 
@@ -125,98 +130,116 @@ namespace lux::communication::transport
 
     void ShmDataPool::initFreeList()
     {
-        // The entire capacity region starts as one big free block.
-        const uint64_t block_offset = sizeof(PoolHeader);
-        auto *block = reinterpret_cast<BlockHeader *>(base_ + block_offset);
+        // Nothing returned yet; the creator's index holds the whole capacity
+        // as one free extent.
+        header_->free_head.store(0, std::memory_order_release);
+        free_by_offset_.clear();
+        free_by_size_.clear();
+        addFree(sizeof(PoolHeader), header_->capacity);
+    }
 
-        block->ref_count.store(0, std::memory_order_relaxed);
-        block->data_size = 0;
-        block->total_size = static_cast<uint32_t>(header_->capacity);
-        block->next_free = 0; // 0 = end of list
-        block->pad_ = 0;
+    void ShmDataPool::eraseFree(std::map<uint64_t, uint64_t>::iterator it)
+    {
+        free_by_size_.erase({it->second, it->first});
+        free_by_offset_.erase(it);
+    }
 
-        header_->free_head.store(block_offset, std::memory_order_release);
+    void ShmDataPool::addFree(uint64_t offset, uint64_t size)
+    {
+        auto next = free_by_offset_.lower_bound(offset);
+        // A block that overlaps a free one is not ours to add (it would be
+        // a second return of the same block): leave it out.
+        if (next != free_by_offset_.end() && next->first < offset + size)
+            return;
+        if (next != free_by_offset_.begin())
+        {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second > offset)
+                return;
+            if (prev->first + prev->second == offset)
+            {
+                offset = prev->first;
+                size += prev->second;
+                eraseFree(prev);
+            }
+        }
+        if (next != free_by_offset_.end() && offset + size == next->first)
+        {
+            size += next->second;
+            eraseFree(next);
+        }
+        free_by_offset_.emplace(offset, size);
+        free_by_size_.emplace(size, offset);
+    }
+
+    void ShmDataPool::takeReturned()
+    {
+        // All of the stack at once: what is pushed meanwhile waits for the
+        // next time.  The links are written by the processes that pushed,
+        // before their push (release); this exchange sees all of them.
+        uint64_t cur = header_->free_head.exchange(0, std::memory_order_acq_rel);
+        const uint64_t end = sizeof(PoolHeader) + header_->capacity;
+        // However the links read, a walk ends: at most one block per
+        // smallest possible block of the pool.
+        uint64_t budget = header_->capacity / (sizeof(BlockHeader) + header_->min_block_size) + 1;
+        while (cur != 0 && budget-- > 0)
+        {
+            // Written by other processes: checked before it is followed.
+            if (cur < sizeof(PoolHeader) || cur + sizeof(BlockHeader) > end || cur % alignof(BlockHeader) != 0)
+                break;
+            const auto *block = reinterpret_cast<const BlockHeader *>(base_ + cur);
+            const uint64_t next = block->next_free;
+            const uint64_t size = block->total_size;
+            if (size >= sizeof(BlockHeader) && size <= end - cur)
+                addFree(cur, size);
+            cur = next;
+        }
     }
 
     ShmDataPool::AllocResult ShmDataPool::allocate(uint32_t size, uint32_t ref_count)
     {
-        const uint32_t needed = alignUp(
-            static_cast<uint32_t>(sizeof(BlockHeader)) + size, 16);
-        const uint32_t min_split = static_cast<uint32_t>(sizeof(BlockHeader)) + header_->min_block_size;
+        if (!is_creator_)
+            return AllocResult{nullptr, 0};
 
-        // The free list has one consumer (this function, which the publisher
-        // never runs concurrently with itself) and many producers: whichever
-        // process drops the last reference to a block pushes it at the head
-        // with a CAS.  Links between blocks already in the list are therefore
-        // ours alone, but the head is not: it is only replaced with a CAS,
-        // and if a release slipped in we walk the list again.
-        for (;;)
+        const uint64_t needed = (uint64_t{sizeof(BlockHeader)} + size + 15) / 16 * 16;
+        if (needed > UINT32_MAX)
+            return AllocResult{nullptr, 0};
+        const uint64_t min_split = sizeof(BlockHeader) + header_->min_block_size;
+
+        takeReturned();
+
+        // The smallest free extent that fits.
+        auto fit = free_by_size_.lower_bound({needed, 0});
+        if (fit == free_by_size_.end())
+            return AllocResult{nullptr, 0}; // no free block is large enough
+        const uint64_t block_offset = fit->second;
+        const uint64_t extent = fit->first;
+        eraseFree(free_by_offset_.find(block_offset));
+
+        // Its tail stays free if it is large enough to be a block.
+        // (Split also when the whole extent would not fit the 32-bit size
+        // in the block header.)
+        uint64_t taken = extent;
+        if (extent - needed >= min_split || extent > UINT32_MAX)
         {
-            bool raced = false;
-            uint64_t prev_offset = 0; // 0 means head
-            uint64_t cur_offset = header_->free_head.load(std::memory_order_acquire);
-
-            while (cur_offset != 0)
-            {
-                auto *block = reinterpret_cast<BlockHeader *>(base_ + cur_offset);
-                if (block->total_size < needed)
-                {
-                    prev_offset = cur_offset;
-                    cur_offset = block->next_free;
-                    continue;
-                }
-
-                // Found a fit.  Take the block out of the list; if it is big
-                // enough, its tail stays in as a new free block.
-                const uint32_t remainder = block->total_size - needed;
-                const bool split = remainder >= min_split;
-                uint64_t replacement = block->next_free;
-                if (split)
-                {
-                    replacement = cur_offset + needed;
-                    auto *tail = reinterpret_cast<BlockHeader *>(base_ + replacement);
-                    tail->ref_count.store(0, std::memory_order_relaxed);
-                    tail->data_size = 0;
-                    tail->total_size = remainder;
-                    tail->next_free = block->next_free;
-                    tail->pad_ = 0;
-                }
-
-                if (prev_offset == 0)
-                {
-                    uint64_t expected = cur_offset;
-                    if (!header_->free_head.compare_exchange_strong(
-                            expected, replacement,
-                            std::memory_order_release, std::memory_order_acquire))
-                    {
-                        raced = true; // nothing of the list was changed yet
-                        break;
-                    }
-                }
-                else
-                {
-                    reinterpret_cast<BlockHeader *>(base_ + prev_offset)->next_free = replacement;
-                }
-
-                if (split)
-                    block->total_size = needed;
-
-                block->ref_count.store(ref_count, std::memory_order_release);
-                block->data_size = size;
-                block->next_free = 0;
-
-                header_->allocated_bytes.fetch_add(block->total_size, std::memory_order_relaxed);
-
-                // Payload starts right after BlockHeader.
-                char *payload = base_ + cur_offset + sizeof(BlockHeader);
-                const uint64_t payload_offset = cur_offset + sizeof(BlockHeader);
-
-                return AllocResult{payload, payload_offset};
-            }
-
-            if (!raced)
-                return AllocResult{nullptr, 0}; // pool is full
+            taken = needed;
+            if (extent > needed)
+                addFree(block_offset + needed, extent - needed);
         }
+
+        auto *block = reinterpret_cast<BlockHeader *>(base_ + block_offset);
+        block->pad0_ = 0;
+        block->data_size = size;
+        block->total_size = static_cast<uint32_t>(taken);
+        block->next_free = 0;
+        block->pad_ = 0;
+        block->ref_count.store(ref_count, std::memory_order_release);
+
+        header_->allocated_bytes.fetch_add(taken, std::memory_order_relaxed);
+
+        // Payload starts right after BlockHeader.
+        const uint64_t payload_offset = block_offset + sizeof(BlockHeader);
+        return AllocResult{base_ + payload_offset, payload_offset};
     }
 
     // Offsets arrive from other processes (in ring slots), so they are checked
@@ -254,7 +277,8 @@ namespace lux::communication::transport
 
         if (block->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
-            // The last reference: the block goes back to the free list.
+            // The last reference: the block goes onto the returned stack, for
+            // the creator to take into its free index.
             header_->allocated_bytes.fetch_sub(block->total_size, std::memory_order_relaxed);
             returnToFreeList(pool_offset - sizeof(BlockHeader));
         }

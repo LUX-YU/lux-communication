@@ -111,6 +111,25 @@ namespace lux::communication
         std::mutex                              poll_mutex_;
         std::vector<std::shared_ptr<PollEntry>> poll_entries_;
         uint64_t               next_handle_{1};
+        /// Bumped (under poll_mutex_) whenever poll_entries_ changes.
+        std::atomic<uint64_t>  poll_version_{0};
+
+        // The thread's own copy of poll_entries_, taken again only when it
+        // changed — and dropped before the thread sleeps, so that a poller
+        // removed meanwhile is not held on to.
+        static constexpr uint64_t               kNoCopy = ~uint64_t{0};
+        std::vector<std::shared_ptr<PollEntry>> entries_;
+        uint64_t                                entries_version_ = kNoCopy;
+
+        /// How long the thread looks again before it sleeps.  Going to sleep
+        /// and being woken costs the writer a system call and this thread a
+        /// wake-up; when messages come faster than that, it is cheaper to
+        /// look again.  Adapts: doubled when the look found work, halved when
+        /// it did not, and started again when the thread is woken with work
+        /// soon after it went to sleep.  (The IO thread's own.)
+        std::chrono::microseconds spin_{0};
+        static constexpr std::chrono::microseconds kMaxSpin{50};
+        static constexpr std::chrono::microseconds kFirstSpin{10};
 
         transport::ShmWakeReceiver wake_;
 

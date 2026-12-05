@@ -277,11 +277,12 @@ namespace lux::communication
             // be copied; one that does not has nowhere to go.
             if (!fits_slot)
             {
-                if (too_large_.first())
+                uint64_t again = 0;
+                if (too_large_.first(again))
                 {
                     detail::report(DiagnosticCode::MessageTooLarge, about(),
                                    std::to_string(wire_size) + " bytes; raise shm.pool_size or "
-                                                               "shm.ring_slot_size");
+                                                               "shm.ring_slot_size" + detail::WarnOnce::since(again));
                 }
                 return;
             }
@@ -324,11 +325,12 @@ namespace lux::communication
             if (wait.expired())
             {
                 peer.stalled = true;
-                if (peer.stall.first())
+                uint64_t again = 0;
+                if (peer.stall.first(again))
                 {
                     detail::report(DiagnosticCode::SubscriberStalled, about(),
                                    describe(peer) + ", " + std::to_string(opts_.qos.max_blocking_time.count()) +
-                                       " ms");
+                                       " ms" + detail::WarnOnce::since(again));
                 }
                 return nullptr;
             }
@@ -370,11 +372,13 @@ namespace lux::communication
             if (wait.expired())
             {
                 pool_stalled_ = true;
-                if (pool_stall_.first())
+                uint64_t again = 0;
+                if (pool_stall_.first(again))
                 {
                     detail::report(DiagnosticCode::DataPoolStalled, about(),
                                    std::to_string(size) + " bytes wanted, " +
-                                       std::to_string(opts_.qos.max_blocking_time.count()) + " ms");
+                                       std::to_string(opts_.qos.max_blocking_time.count()) + " ms" +
+                                       detail::WarnOnce::since(again));
                 }
                 return block; // none
             }

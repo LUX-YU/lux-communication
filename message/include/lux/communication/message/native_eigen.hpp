@@ -25,6 +25,7 @@ namespace lux::communication::message::native
         using T = Eigen::Matrix<S, R, C, O, MR, MC>;
 
         static constexpr bool bitwise = R != Eigen::Dynamic && C != Eigen::Dynamic && std::is_arithmetic_v<S>;
+        static constexpr bool reads_into_used = true; // get() sets the shape and every coefficient
 
         static size_t size(const T& value)
         {
@@ -84,6 +85,7 @@ namespace lux::communication::message::native
         using T = Eigen::Quaternion<S, O>;
 
         static constexpr bool bitwise = std::is_arithmetic_v<S>;
+        static constexpr bool reads_into_used = true;
 
         static void describe(Hasher& h)
         {

@@ -2,11 +2,19 @@
 
 /// ShmDataPool — shared-memory data pool for large message 1:N transmission.
 ///
-/// The pool is a single SHM segment with a variable-size free-list allocator.
+/// The pool is a single SHM segment with a variable-size allocator.
 /// Publisher allocates a block (one reference, its own), serialises data
 /// once, and writes a PoolDescriptor into the ring of each receiving node,
 /// taking a reference for each.  Each of those reads from the pool and gives
-/// its reference back; the last one returns the block to the free-list.
+/// its reference back; the last one pushes the block onto the pool's stack of
+/// returned blocks (in the shared memory: whichever process it is).
+///
+/// Only the publisher allocates, so what is free is known to it alone: an
+/// index in its own memory, by offset and by size.  Before allocating it
+/// takes the returned blocks into the index, merging each with the free
+/// blocks next to it, and then takes the smallest free block that fits.  A
+/// pool used for messages of varying size therefore does not fall apart into
+/// pieces too small for the larger ones.
 
 #include <atomic>
 #include <cstddef>
@@ -14,8 +22,11 @@
 #include <lux/communication/platform/SharedMemory.hpp>
 #include <lux/communication/visibility.h>
 #include <lux/communication/ShmError.hpp>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 
 namespace lux::communication::transport
 {
@@ -38,7 +49,7 @@ namespace lux::communication::transport
         uint64_t capacity; // usable bytes (excluding PoolHeader)
         uint32_t min_block_size;
         uint32_t pad0_;
-        std::atomic<uint64_t> free_head; // offset to first free block (0 = end)
+        std::atomic<uint64_t> free_head; // returned blocks, a stack: offset of the last returned (0 = none)
         std::atomic<uint64_t> allocated_bytes;
         char pad_[24];
     };
@@ -50,7 +61,7 @@ namespace lux::communication::transport
         std::atomic<uint32_t> ref_count; ///< references held: the publisher's while it hands the block out, one per reader
         uint32_t data_size;  // actual payload bytes
         uint32_t total_size; // sizeof(BlockHeader) + payload_capacity (aligned)
-        uint64_t next_free;  // offset of next free block (when Free)
+        uint64_t next_free;  // offset of the block returned before it (on the returned stack)
         uint64_t pad_;
     };
     static_assert(sizeof(BlockHeader) == 32);
@@ -103,8 +114,9 @@ namespace lux::communication::transport
         };
 
         /// Allocate a block of at least @p size bytes. ref_count is set to @p ref_count.
-        /// Must not run concurrently with itself; releases may run at any time.
-        /// @return result with payload==nullptr if pool is full.
+        /// The creator only; must not run concurrently with itself; releases
+        /// may run at any time.
+        /// @return result with payload==nullptr if no free block is large enough.
         AllocResult allocate(uint32_t size, uint32_t ref_count);
 
         /// Add one reference to the block whose payload is at @p pool_offset:
@@ -136,6 +148,12 @@ namespace lux::communication::transport
         void initFreeList();
         void returnToFreeList(uint64_t block_offset);
 
+        /// Take the returned blocks into the free index (creator only).
+        void takeReturned();
+        /// Put a free extent into the index, merged with free neighbours.
+        void addFree(uint64_t offset, uint64_t size);
+        void eraseFree(std::map<uint64_t, uint64_t>::iterator it);
+
         /// The header of the block whose payload is at @p pool_offset, or
         /// nullptr if no block can be there (the offset came from another process).
         BlockHeader *blockOf(uint64_t pool_offset);
@@ -151,6 +169,12 @@ namespace lux::communication::transport
         char *base_ = nullptr; // == shm_->data()
         std::string shm_name_;
         bool is_creator_ = false;
+
+        // The creator's index of free extents (block offset → bytes, and
+        // (bytes, offset) for the smallest fit).  Blocks handed out or on the
+        // returned stack are in neither.
+        std::map<uint64_t, uint64_t>                 free_by_offset_;
+        std::set<std::pair<uint64_t, uint64_t>>      free_by_size_;
     };
 
 } // namespace lux::communication::transport

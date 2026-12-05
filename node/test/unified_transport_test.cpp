@@ -10,6 +10,7 @@
  *  5. Executor integration (SingleThreadedExecutor + spinSome)
  *  6. Node stop() orderly shutdown
  *  7. Diagnostics: codes, the handler, WarnOnce
+ *  8. FramePool and MessageCache: what messages from other processes are kept in
  */
 #include <iostream>
 #include <cassert>
@@ -37,6 +38,7 @@
 #include <lux/communication/platform/Process.hpp>
 #include <lux/communication/Domain.hpp>
 #include <lux/communication/detail/FramePool.hpp>
+#include <lux/communication/detail/MessageCache.hpp>
 
 #include <cstring>
 #include <string>  // for HeapMsg
@@ -329,9 +331,37 @@ static void testDiagnostics()
         comm::detail::WarnOnce once;
         const bool a = once.first();
         const bool b = once.first();
-        once.rearm();
-        const bool c = once.first();
-        CHECK(a && !b && c, "first() once, again after rearm()");
+        CHECK(a && !b, "first() once while it lasts");
+
+        // A condition that clears and comes back: reported again only once
+        // the interval since the last report has passed, with the count of
+        // comebacks held back meanwhile.
+        comm::detail::WarnOnce flap(200'000'000); // 200 ms
+        uint64_t again = 99;
+        CHECK(flap.first(again) && again == 0, "the start is reported");
+        int held_back = 0;
+        for (int i = 0; i < 1000; ++i) // full, room, full, room ... within the interval
+        {
+            flap.rearm();
+            if (flap.first(again))
+                held_back = -1000000;
+            else
+                ++held_back;
+        }
+        CHECK(held_back == 1000, "comebacks within the interval are not reported");
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        CHECK(flap.first(again) && again == 1000, "a held-back comeback that lasts is reported after the interval, with the count");
+        CHECK(!flap.first(again), "and not again while it lasts");
+        flap.rearm();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        CHECK(flap.first(again) && again == 0, "a comeback after the interval is reported at once");
+        flap.rearm();
+        CHECK(!flap.first(again), "held back again");
+        flap.rearm(); // cleared before the interval: nothing left to report
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        uint64_t later = 0;
+        CHECK(flap.first(later) && later == 1, "the next start counts the one that cleared unreported");
+        CHECK(comm::detail::WarnOnce::since(0).empty() && !comm::detail::WarnOnce::since(3).empty(), "since()");
 
         comm::detail::WarnOnce race;
         std::atomic<int> winners{0};
@@ -1172,6 +1202,58 @@ static void testFramePool()
     std::cout << "OK (" << (tests_passed - prior) << " checks)\n";
 }
 
+// ─── MessageCache: objects large messages are read into, kept ────────────────
+
+static void testMessageCache()
+{
+    std::cout << "[MessageCache] reuse, the bound, objects outliving the cache's owner ... " << std::flush;
+    const int prior = tests_passed;
+
+    struct Large
+    {
+        std::vector<int> buffer;
+        int              tag = 0;
+    };
+    using Cache = comm::detail::MessageCache<Large>;
+
+    auto cache = std::make_shared<Cache>();
+    const Large* first_obj = nullptr;
+    const int* first_buffer = nullptr;
+    {
+        auto m = cache->take();
+        m->buffer.assign(1000, 7);
+        first_obj = m.get();
+        first_buffer = m->buffer.data();
+    }
+    CHECK(cache->keptCount() == 1, "an object comes back when the last shared_ptr goes");
+    {
+        auto m = cache->take();
+        CHECK(m.get() == first_obj && m->buffer.data() == first_buffer, "and is handed out again, its buffer kept");
+        CHECK(cache->keptCount() == 0, "while out, it is not kept");
+    }
+
+    // At most kKeep kept, however many were out at once.
+    {
+        std::vector<std::shared_ptr<Large>> out;
+        for (size_t i = 0; i < Cache::kKeep + 4; ++i)
+            out.push_back(cache->take());
+    }
+    CHECK(cache->keptCount() == Cache::kKeep, "at most kKeep are kept");
+
+    // Out on other threads when its owner lets go of the cache: they come
+    // back to it all the same, and it goes with the last of them.
+    std::weak_ptr<Cache> watch = cache;
+    std::vector<std::shared_ptr<Large>> out;
+    for (int i = 0; i < 2; ++i)
+        out.push_back(cache->take());
+    cache.reset();
+    CHECK(!watch.expired(), "the cache lives while an object of it is out");
+    std::thread([held = std::move(out)]() mutable { held.clear(); }).join();
+    CHECK(watch.expired(), "and goes with the last of them");
+
+    std::cout << "OK (" << (tests_passed - prior) << " checks)\n";
+}
+
 int main()
 {
     std::cout << "=== Phase 5: Unified Transport Test ===\n\n";
@@ -1189,6 +1271,7 @@ int main()
     testEmplace();
     testLoanSameProcess();
     testFramePool();
+    testMessageCache();
     testLongTopicName();
     testNoCopyForNobody();
 

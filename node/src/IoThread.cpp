@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "lux/communication/detail/CpuRelax.hpp"
+
 namespace lux::communication
 {
     using std::chrono::microseconds;
@@ -34,6 +36,7 @@ namespace lux::communication
             entry->handle = handle;
             entry->fn = std::move(fn);
             poll_entries_.push_back(std::move(entry));
+            poll_version_.fetch_add(1, std::memory_order_release);
         }
         start();
         wake(); // it gets its first call now, not when the thread next wakes up
@@ -50,6 +53,7 @@ namespace lux::communication
                 e->removed.store(true, std::memory_order_seq_cst); // a round under way skips it
                 return true;
             });
+            poll_version_.fetch_add(1, std::memory_order_release);
         }
         // A round under way may be running it: settle() waits for that round
         // (and returns at once on the IO thread itself).
@@ -137,14 +141,16 @@ namespace lux::communication
 
         bool worked = reactor_.pollOnce(milliseconds{0}) > 0;
 
-        // Run without the lock: a poller may register or remove pollers.
-        std::vector<std::shared_ptr<PollEntry>> entries;
+        // Run without the lock: a poller may register or remove pollers.  From
+        // the thread's copy of the list, taken again when the list changed.
+        if (poll_version_.load(std::memory_order_acquire) != entries_version_)
         {
             std::lock_guard lock(poll_mutex_);
-            entries = poll_entries_;
+            entries_ = poll_entries_;
+            entries_version_ = poll_version_.load(std::memory_order_relaxed);
         }
         microseconds wait = kNoHurry;
-        for (const auto& entry : entries)
+        for (const auto& entry : entries_)
         {
             if (entry->removed.load(std::memory_order_seq_cst))
                 continue; // removed by a poller before it in this round
@@ -159,11 +165,38 @@ namespace lux::communication
 
     void IoThread::ioLoop()
     {
+        using Clock = std::chrono::steady_clock;
+        bool woke_soon = false; // the last sleep was short: work may be coming fast
         while (running_.load(std::memory_order_relaxed))
         {
             microseconds wait = pass();
             if (wait.count() <= 0)
+            {
+                // Woken with work soon after going to sleep: look again for a
+                // while before the next sleep (see spin_).
+                if (woke_soon && spin_.count() == 0)
+                    spin_ = kFirstSpin;
+                woke_soon = false;
                 continue; // more may be waiting
+            }
+            woke_soon = false;
+
+            // Look again for a while, as long as that pays.
+            if (spin_.count() > 0)
+            {
+                const auto until = Clock::now() + spin_;
+                do
+                {
+                    detail::cpuRelax();
+                    wait = pass();
+                } while (wait.count() > 0 && Clock::now() < until && running_.load(std::memory_order_relaxed));
+                if (wait.count() <= 0)
+                {
+                    spin_ = std::min(spin_ * 2, kMaxSpin);
+                    continue;
+                }
+                spin_ /= 2;
+            }
 
             // About to sleep: say so, then look once more — a ring writer
             // that missed the announcement wrote before this second look.
@@ -175,14 +208,20 @@ namespace lux::communication
                 continue;
             }
 
+            // Asleep, it holds no poller (one removed meanwhile goes now).
+            entries_.clear();
+            entries_version_ = kNoCopy;
+
             // One wait for everything: the sockets, the ring writers of
             // other processes (the wake channel, a source of the reactor),
             // and wake() from this one.
+            const auto slept_from = Clock::now();
             {
                 Round round(round_, round_events_);
                 reactor_.pollOnce(std::chrono::ceil<milliseconds>(wait));
             }
             wake_.cancel();
+            woke_soon = Clock::now() - slept_from < 2 * kMaxSpin;
         }
     }
 }

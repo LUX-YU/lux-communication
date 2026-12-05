@@ -53,6 +53,9 @@ target_include_directories(net_path_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../
 add_executable(shm_benchmark_test shm_benchmark_test.cpp)
 target_link_libraries(shm_benchmark_test PRIVATE lux::communication::node)
 target_include_directories(shm_benchmark_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../pinclude)
+if(WIN32)
+    target_link_libraries(shm_benchmark_test PRIVATE psapi)
+endif()
 
 add_executable(timeorder_executor_test timeorder_executor_test.cpp)
 target_link_libraries(timeorder_executor_test PRIVATE lux::communication::node lux::communication::builtin_msgs)

@@ -15,6 +15,8 @@
 ///  12. ShmDataPool split on alloc
 ///  13. HugePages TryHuge fallback
 ///  14. PoolDescriptor round-trip through ring
+///  15. ShmDataPool merges returned blocks (no fragmentation)
+///  16. ShmDataPool releases on other threads racing allocations
 
 #include "test_support.hpp"
 #include "transport_helpers.hpp"
@@ -32,6 +34,7 @@
 #include <iostream>
 #include <thread>
 #include <vector>
+#include <cstddef>
 #include <chrono>
 #include <atomic>
 #include <string>
@@ -453,6 +456,100 @@ void test_pool_descriptor_ring_roundtrip() {
     std::cout << "OK\n";
 }
 
+// ─── Test 15: ShmDataPool merges what is returned ──────────────────────────────
+
+void test_pool_coalesces() {
+    std::cout << "[15] ShmDataPool merges returned blocks ... ";
+
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_coalesce", 64u << 20));
+
+    // Carved into 1 MB blocks, all given back: the pool is one piece again.
+    std::vector<uint64_t> held;
+    for (;;) {
+        auto r = pool.allocate(1u << 20, 1);
+        if (!r.payload) break;
+        held.push_back(r.pool_offset);
+    }
+    CHECK(held.size() >= 60);
+    for (auto off : held) pool.release(off);
+    CHECK(pool.allocatedBytes() == 0);
+    auto big = pool.allocate(48u << 20, 1);
+    CHECK(big.payload != nullptr);
+    pool.release(big.pool_offset);
+
+    // Sizes that vary, a few in flight, given back in another order than
+    // taken: never a failure while most of the pool is free.
+    std::vector<uint64_t> live;
+    int fails = 0;
+    for (int i = 0; i < 3000; ++i) {
+        auto r = pool.allocate(((1u + (i * 7) % 5) << 20) + (i % 3) * 4096, 1);
+        if (!r.payload) { ++fails; continue; }
+        live.push_back(r.pool_offset);
+        if (live.size() > 6) {
+            const size_t k = static_cast<size_t>(i) % live.size();
+            pool.release(live[k]);
+            live.erase(live.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+    }
+    CHECK(fails == 0);
+    for (auto off : live) pool.release(off);
+    CHECK(pool.allocatedBytes() == 0);
+    auto whole = pool.allocate((64u << 20) - 64, 1);
+    CHECK(whole.payload != nullptr);
+    pool.release(whole.pool_offset);
+
+    std::cout << "OK\n";
+}
+
+// ─── Test 16: ShmDataPool releases on other threads while allocating ──────────
+
+void test_pool_release_races_allocate() {
+    std::cout << "[16] ShmDataPool releases racing allocations ... ";
+
+    auto pool = expectOk(transport::ShmDataPool::create("test_pool_race", 16u << 20));
+
+    // The allocator hands each block to a reader thread, which checks the
+    // block is still its own and gives it back.
+    constexpr int kReaders = 4;
+    struct Handoff { std::atomic<uint64_t> offset{0}; std::atomic<uint32_t> size{0}; };
+    std::vector<Handoff> slots(kReaders);
+    std::atomic<bool> done{false};
+    std::atomic<int> corrupt{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < kReaders; ++t) {
+        readers.emplace_back([&, t] {
+            while (!done.load() || slots[t].offset.load() != 0) {
+                const uint64_t off = slots[t].offset.load(std::memory_order_acquire);
+                if (off == 0) { std::this_thread::yield(); continue; }
+                const uint32_t n = slots[t].size.load();
+                const auto* p = static_cast<const uint8_t*>(pool.read(off, n));
+                if (!p || p[0] != static_cast<uint8_t>(t + 1) || p[n - 1] != static_cast<uint8_t>(t + 1))
+                    corrupt.fetch_add(1);
+                slots[t].offset.store(0, std::memory_order_release);
+                pool.release(off);
+            }
+        });
+    }
+    int fails = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const int t = i % kReaders;
+        while (slots[t].offset.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        const uint32_t n = 4096u * (1u + static_cast<uint32_t>(i * 13) % 200);
+        auto r = pool.allocate(n, 1);
+        if (!r.payload) { ++fails; continue; }
+        std::memset(r.payload, t + 1, n);
+        slots[t].size.store(n);
+        slots[t].offset.store(r.pool_offset, std::memory_order_release);
+    }
+    done = true;
+    for (auto& th : readers) th.join();
+    CHECK(corrupt.load() == 0);
+    CHECK(fails == 0); // at most 4 blocks of < 1 MB in a 16 MB pool
+    CHECK(pool.allocatedBytes() == 0);
+
+    std::cout << "OK\n";
+}
+
 // ─── main ──────────────────────────────────────────────────────────────────────
 
 int main() {
@@ -472,6 +569,8 @@ int main() {
     test_pool_split();
     test_huge_pages_fallback();
     test_pool_descriptor_ring_roundtrip();
+    test_pool_coalesces();
+    test_pool_release_races_allocate();
 
     std::cout << "\n=== Results: " << tests_passed << " passed, "
               << tests_failed << " failed ===\n";
